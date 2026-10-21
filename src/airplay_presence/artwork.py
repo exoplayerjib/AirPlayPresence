@@ -421,7 +421,10 @@ class ArtworkResolver:
     Resolution chain per track: iTunes Search (if enabled) → Spotify Web
     API (if credentials are configured) → Deezer public search (if
     enabled) → litterbox upload. The first source that returns a URL
-    wins; misses move down the chain.
+    wins; misses move down the chain. The network cooldown gates only
+    the final upload step — search sources are queried even during a
+    cooldown, so a track change is never denied art the searches could
+    have served.
     """
 
     def __init__(
@@ -463,16 +466,18 @@ class ArtworkResolver:
         if cached and now - cached[1] < UPLOAD_TTL:
             self.last_failure_kind = None
             return cached[0]
-        if now - self._last_fail < self._gate_seconds:
-            # network cooldown: a still-valid cached link may be served, but
-            # no new upload attempts until the cooldown expires
-            return cached[0] if cached and now - cached[1] < UPLOAD_TTL else None
         url = self._lookup_itunes(title, artist) if self.itunes else None
         if not url and self.spotify is not None:
             url = self.spotify.lookup(title, artist)
         if not url and self.deezer is not None:
             url = self.deezer.lookup(title, artist)
         if not url:
+            if time.monotonic() - self._last_fail < self._gate_seconds:
+                # network cooldown: the searches above never touch litterbox,
+                # so they run regardless — only the upload step waits out the
+                # gate. No attempt, no re-arm: the original failure's kind and
+                # strikes stay in place for the next real attempt.
+                return None
             # uxplay keeps the previous track's cover in the -ca file until the
             # new one arrives; a cover first accepted for another album is
             # stale and must not be uploaded under this track
