@@ -11,14 +11,14 @@
 #                              cover-art fallback (env SPOTIFY_CLIENT_ID /
 #                              SPOTIFY_CLIENT_SECRET override the stored files)
 #   ./run.sh -- <extra args> - extra args are passed to the program
+# The full DEBUG log (exceptions, Discord payloads, timers, all uxplay
+# output) is always written to .run/airplay-presence.log; pass --log FILE
+# in the extra args to write it somewhere else instead.
 # Useful extra args (see .venv/bin/python -m airplay_presence -h):
-#   --log [FILE]  also write the full DEBUG log (exceptions, Discord payloads,
-#                 timers, all uxplay output) to a file (default .run/airplay-presence.log)
 #   --itunes-art  look up cover art on iTunes before uploading
 #
 # Examples:
-#   ./run.sh -- --log              # file log; value printed to the console at startup
-#   ./run.sh -- --log /tmp/dbg.log
+#   ./run.sh -- --log /tmp/dbg.log # log to a custom file instead of .run/
 #   ./run.sh --spotify-id ID --spotify-secret SECRET -- --itunes-art
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -109,5 +109,18 @@ fi
 
 mkdir -p "$PID_DIR"
 echo $$ > "$PID_DIR/launcher.pid"
+
+# Always persist the full DEBUG log (default .run/airplay-presence.log) so a
+# session stays diagnosable after the TUI and its ring buffer are gone —
+# unless the caller passed their own --log/--log=FILE in the extra args.
+have_log=0
+for arg in "${passthrough[@]}"; do
+    case $arg in
+        --log|--log=*) have_log=1 ;;
+    esac
+done
+if [[ $have_log -eq 0 ]]; then
+    passthrough+=(--log)
+fi
 
 exec .venv/bin/python -m airplay_presence "${passthrough[@]}"
