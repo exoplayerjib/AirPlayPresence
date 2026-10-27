@@ -385,3 +385,45 @@ def make_ui_server(
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("web ui at http://127.0.0.1:%d", port)
     return server
+
+
+def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
+    """Tunnel-facing server: GET /art only, bound to localhost.
+
+    cloudflared forwards public requests here, so this must never share the
+    web UI's port — /config writes and /state stay unreachable from outside.
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            log.debug("art server: " + format, *args)
+
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] != "/art":
+                self.send_error(404)
+                return
+            try:
+                data = image_path.read_bytes()
+            except OSError:
+                data = b""
+            if not valid_art_bytes(data):
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self) -> None:
+            self.send_error(404)
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        log.warning("tunnel art server disabled: cannot bind port %d (%s)", port, exc)
+        return None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("tunnel art server at http://127.0.0.1:%d/art", port)
+    return server

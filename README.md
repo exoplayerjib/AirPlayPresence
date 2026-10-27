@@ -11,7 +11,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **Self-contained AirPlay server** — spawns `uxplay` itself as a headless, audio-only receiver (no mirroring window); just pick it from the AirPlay menu on your device.
 - **Discord Rich Presence** — "Listening to Apple Music" with cover art and a live elapsed / remaining timer.
 - **Editable presence lines** — choose what goes on each of the four Discord lines (title / artist / album / album artist / genre / fixed text) and what the member-list badge shows, right from the web UI. Saved across restarts.
-- **Cover art pipeline** — the validated cover file is uploaded to litterbox.catbox.moe (1-hour links); pass `--itunes-art` to try the iTunes CDN first. With Spotify app credentials (`--spotify-client-id`/`--spotify-client-secret` or `$SPOTIFY_CLIENT_ID`/`$SPOTIFY_CLIENT_SECRET`), tracks the iTunes Search misses fall back to a Spotify catalog lookup (client-credentials token, cached ~1h; requires Premium on the developer account). `--deezer-art` adds a keyless Deezer lookup for anything iTunes/Spotify missed.
+- **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes, Spotify, and Deezer lookups cover tracks with no usable local file.
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
 - **Local web page** — cover art, track info, and a progress bar at `http://127.0.0.1:8080`.
@@ -22,6 +22,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - Linux (Avahi/mDNS enabled — standard on most desktops)
 - Python **3.10+**
 - [`uxplay`](https://github.com/FDH2/UxPlay) and its GStreamer plugins
+- [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for tunnel-served cover art (no Cloudflare account or domain needed)
 - The **Discord desktop app** running on the same machine
 
 ## Install
@@ -142,9 +143,10 @@ Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 | `--ui-port N` | 8080 | Local web UI port |
 | `--no-ui` / `--no-browser` | — | Disable the web UI / auto-open |
 | `--no-mpris` | — | Disable the D-Bus media player |
-| `--no-image` | — | Disable cover-art upload |
-| `--itunes-art` | — | Look up cover art on iTunes before uploading (upload-only by default) |
-| `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when iTunes/Spotify have no match |
+| `--no-tunnel` | — | Disable the Cloudflare tunnel; only optional search sources supply art |
+| `--tunnel-port N` | 8081 | Localhost port for the art-only server exposed through the tunnel |
+| `--itunes-art` | — | Look up cover art on iTunes when no local cover is available |
+| `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when the local file/iTunes/Spotify have no art |
 | `--spotify-client-id` / `$SPOTIFY_CLIENT_ID` | — | Spotify app client ID; enables the Spotify cover-art fallback (needs `--spotify-client-secret` too) |
 | `--spotify-client-secret` / `$SPOTIFY_CLIENT_SECRET` | — | Spotify app client secret |
 | `--meta-file` / `--image-file` | `/tmp/uxplay/…` | uxplay output file paths |
@@ -188,7 +190,7 @@ journalctl --user -u airplaypresence.service -f
 - **Server doesn't appear on the phone** — check the firewall section above; verify mDNS is running (`systemctl status avahi-daemon`).
 - **Connects but no sound** — missing GStreamer audio plugins; install `gstreamer1.0-libav` and the plugin for your audio server (PipeWire/Pulse/ALSA).
 - **No countdown timer in Discord** — progress data only exists for **audio-only (ALAC)** streaming, which is how Apple Music streams by default. Screen-mirroring (AAC) provides none — the presence still shows track info, just without times.
-- **Cover art missing** — a valid cover file is uploaded to litterbox.catbox.moe (1-hour links; once a link expires, the next update uploads a fresh one), which needs internet access; pass `--itunes-art` to try the iTunes CDN first. Invalid/placeholder images are never uploaded immediately — the file is polled briefly, then retried at every heartbeat until valid. Genuine server-side failures (litterbox refusing, CDN lag) open a 60-second cooldown so your IP isn't hammered; after three consecutive failures the cooldown extends to 5 minutes until the next success, and the rejection status plus response body are logged, so the TUI/log tells you whether it's an outage (retry until it passes) or an IP rate-limit (~1h, wait it out). If Discord's first fetch of a link fails, the link is varied on every update so Discord re-fetches instead of pinning a broken placeholder. With Spotify credentials set (`--spotify-client-id`/`--spotify-client-secret` or `$SPOTIFY_CLIENT_ID`/`$SPOTIFY_CLIENT_SECRET`), songs the iTunes Search doesn't know fall back to a Spotify catalog lookup (client-credentials token cached until a minute before expiry) before the upload step; `--deezer-art` adds a keyless Deezer search as a further fallback.
+- **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art`, Spotify credentials (`--spotify-client-id`/`--spotify-client-secret` or `$SPOTIFY_CLIENT_ID`/`$SPOTIFY_CLIENT_SECRET`), and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.
 - **Presence stops updating** — the Discord desktop app must be running on the same machine; sends are rate-limited to stay within Discord's limits (deferred sends are logged).
 
 ## Limitations

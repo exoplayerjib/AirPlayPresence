@@ -119,27 +119,18 @@ def detail_lines(state, extras: dict, width: int) -> list[str]:
             wrap("cover art", f"{size} bytes, {state_txt}{age_text}")
 
     header("cover art cache")
-    uploader, resolver = extras.get("uploader"), extras.get("resolver")
-    if uploader is None:
-        wrap("upload", "disabled (--no-image)")
+    tunnel = extras.get("tunnel")
+    if tunnel is None or not tunnel.enabled:
+        wrap("tunnel", "disabled (--no-tunnel)")
+    elif tunnel.url:
+        wrap("tunnel", f"ready - {tunnel.url}")
     else:
-        entries = uploader.cache_info()
-        if not entries:
-            wrap("upload", "empty")
-        for digest, age in entries[:4]:
-            wrap(digest, f"age {fmt_time(age)}, TTL left {fmt_time(max(0, 3600 - age))}")
+        wrap("tunnel", tunnel.status)
+    resolver = extras.get("resolver")
     if resolver is not None:
-        remaining = resolver.retry_gate_remaining()
         kind = resolver.last_failure_kind
-        status = getattr(resolver, "last_http_status", None)
-        gate_text = {"no-file": "no art file yet - next heartbeat retries", "disabled": "uploads off"}.get(kind)
-        if remaining > 0 and kind == "network":
-            suffix = f" (HTTP {status})" if status else " (network)"
-            wrap("retry gate", f"cooldown {remaining:.0f}s{suffix}")
-        elif gate_text and remaining <= 0:
-            wrap("retry gate", f"open - {gate_text}")
-        else:
-            wrap("retry gate", "open" if remaining <= 0 else f"cooldown {remaining:.0f}s")
+        if kind == "no-file":
+            wrap("local art", "not ready - next heartbeat retries")
         for key, age in resolver.cache_info()[:4]:
             wrap(key, f"age {fmt_time(age)}")
     return lines

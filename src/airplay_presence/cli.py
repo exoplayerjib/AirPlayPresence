@@ -14,17 +14,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--meta-file", default="/tmp/uxplay/meta.txt")
     parser.add_argument("--image-file", default="/tmp/uxplay/image.jpeg")
-    parser.add_argument("--no-image", action="store_true", help="do not upload cover art")
-    parser.add_argument("--itunes-art", action="store_true", help="look up cover art on iTunes before uploading (upload-only by default)")
+    parser.add_argument("--no-tunnel", action="store_true", help="disable the Cloudflare tunnel that serves local cover art to Discord (search sources still apply)")
+    parser.add_argument("--tunnel-port", type=int, default=8081, help="localhost port for the art-only server the Cloudflare tunnel exposes (default 8081)")
+    parser.add_argument("--itunes-art", action="store_true", help="look up cover art on iTunes when no local cover is available")
     parser.add_argument(
         "--deezer-art",
         action="store_true",
-        help="also look up cover art on Deezer (keyless, no account) when iTunes/Spotify have no match",
+        help="also look up cover art on Deezer (keyless, no account) when the local file/iTunes/Spotify have no art",
     )
     parser.add_argument(
         "--spotify-client-id",
         default=os.environ.get("SPOTIFY_CLIENT_ID"),
-        help="Spotify app client ID for the cover-art fallback between iTunes and upload (defaults to $SPOTIFY_CLIENT_ID)",
+        help="Spotify app client ID for the cover-art fallback between iTunes and Deezer (defaults to $SPOTIFY_CLIENT_ID)",
     )
     parser.add_argument(
         "--spotify-client-secret",

@@ -14,14 +14,15 @@ from pathlib import Path
 from watchdog.observers import Observer
 
 from .ringlog import RingBufferHandler
-from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, ImageUploader, SpotifyLookup
+from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, LocalArtSource, SpotifyLookup
 from .cli import parse_args
 from .config import PresenceConfig
 from .mpris import MPRIS_AVAILABLE, MprisServer
 from .presence import PresenceBridge
 from .state import AppState, ProgressState
+from .tunnel import CloudflareTunnel
 from .uxplay import read_uxplay_output, spawn_uxplay
-from .webui import make_ui_server
+from .webui import make_art_server, make_ui_server
 from .worker import Debouncer, MetaFileHandler, run_worker
 
 log = logging.getLogger("airplay-presence")
@@ -128,8 +129,14 @@ def main() -> int:
         log.warning(
             "spotify fallback needs both a client id and a client secret; disabled"
         )
+    art_server = None
+    tunnel = CloudflareTunnel(args.tunnel_port, enabled=not args.no_tunnel)
+    if not args.no_tunnel:
+        art_server = make_art_server(args.tunnel_port, image_path)
+        if art_server is not None:
+            tunnel.start()
     artwork = ArtworkResolver(
-        ImageUploader(not args.no_image),
+        LocalArtSource(tunnel, image_path),
         itunes=args.itunes_art,
         spotify=spotify,
         deezer=DeezerLookup() if args.deezer_art else None,
@@ -168,6 +175,13 @@ def main() -> int:
                     pass
             else:
                 log.error(message)
+            tunnel.shutdown()
+            if art_server is not None:
+                art_server.shutdown()
+                art_server.server_close()
+            if ui_server is not None:
+                ui_server.shutdown()
+                ui_server.server_close()
             return 1
         log.info("uxplay running (pid %d)", proc.pid)
         if ui_server is not None and not args.no_browser:
@@ -230,7 +244,7 @@ def main() -> int:
                 "webui_url": None if ui_server is None else f"http://127.0.0.1:{args.ui_port}",
                 "config_path": str(config_path),
                 "cover_path": image_path,
-                "uploader": artwork.uploader,
+                "tunnel": tunnel,
                 "resolver": artwork,
                 "open_webui": open_webui,
             }
@@ -282,6 +296,10 @@ def main() -> int:
         stop_event.set()
         worker.join(timeout=5)
         art_worker.join(timeout=5)
+        if art_server is not None:
+            art_server.shutdown()
+            art_server.server_close()
+        tunnel.shutdown()
         if ui_server is not None:
             ui_server.shutdown()
             ui_server.server_close()

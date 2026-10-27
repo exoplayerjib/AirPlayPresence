@@ -13,15 +13,14 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 
 from .constants import (
-    DEEZER_SEARCH_URL, MIN_ART_BYTES, ART_SETTLE_TIMEOUT, SPOTIFY_TOKEN_MARGIN,
-    UPLOAD_EXPIRY, UPLOAD_GATE_EXTENDED_SECONDS,
-    UPLOAD_GATE_EXTENDED_STRIKES, UPLOAD_HTTP_FAILURE_BODY_CAPTURE, UPLOAD_HTTP_RETRIES,
-    UPLOAD_HTTP_RETRY_BACKOFF, UPLOAD_RETRY, UPLOAD_RETRY_TRANSIENT, UPLOAD_TTL,
-    UPLOAD_URL, UPLOAD_USER_AGENT, UPLOAD_VERIFY_TIMEOUT,
+    ART_TTL,
+    DEEZER_SEARCH_URL,
+    MIN_ART_BYTES,
+    ART_SETTLE_TIMEOUT,
+    SPOTIFY_TOKEN_MARGIN,
 )
 
 
@@ -58,164 +57,52 @@ def wait_valid_art(path: Path, timeout: float = ART_SETTLE_TIMEOUT, accept=None)
         time.sleep(0.5)
 
 
-class ImageUploader:
-    def __init__(self, enabled: bool):
-        self.enabled = enabled
-        self._cache: dict[str, tuple[str, float]] = {}
-        # digest -> album (or title) of the track the art was first accepted for
+class LocalArtSource:
+    """Resolves the local -ca cover file into a public URL via the tunnel.
+
+    No upload ever happens: Discord fetches the exact bytes uxplay wrote,
+    through Cloudflare. Failures are always "no-file" class (tunnel not
+    ready / file absent/placeholder/stale) — the next heartbeat retries,
+    there is no server to rate-limit us."""
+
+    def __init__(self, tunnel, image_path: Path):
+        self.tunnel = tunnel
+        self._image_path = image_path
+        # digest -> album (or title) of the track the art was first accepted
+        # for: uxplay leaves the previous track's cover in place until the new
+        # one arrives, and that stale image must not serve the new track
         self._owners: dict[str, str] = {}
         self._lock = threading.Lock()
-        # why the last url_for attempt failed: "no-file" (invalid/missing art
-        # file — retryable immediately) or "network" (litterbox refused —
-        # server-side, needs a cooldown)
         self.last_failure_kind: str | None = None
-        self.last_http_status: int | None = None
 
     def _accepts(self, data: bytes, owner: str) -> bool:
         with self._lock:
             known = self._owners.get(hashlib.sha256(data).hexdigest())
         return known is None or known == owner
 
-    def url_for(self, path: Path, wait: bool = True, owner: str | None = None) -> str | None:
-        if not self.enabled:
+    def url_for(self, wait: bool = True, owner: str | None = None) -> str | None:
+        url = self.tunnel.url
+        if not self.tunnel.enabled:
             self.last_failure_kind = "disabled"
             return None
-        accept = None if owner is None else (lambda data: self._accepts(data, owner))
-        data = wait_valid_art(path, accept=accept) if wait else read_valid_art(path, accept=accept)
-        if data is None:
-            if wait:
-                try:
-                    raw = path.read_bytes()
-                    if not raw:
-                        log.warning("cover art file %s is empty; retrying at the next heartbeat", path)
-                    elif valid_art_bytes(raw):
-                        log.info("cover art in %s is still the previous track's; retrying at the next heartbeat", path)
-                    else:
-                        kind = "placeholder" if len(raw) < 200 else "wrong format"
-                        log.warning(
-                            "no valid cover art in %s (%d bytes, %s); retrying at the next heartbeat",
-                            path, len(raw), kind,
-                        )
-                except OSError:
-                    log.warning("cover art file %s absent; retrying at the next heartbeat", path)
+        if url is None:
             self.last_failure_kind = "no-file"
             return None
-        self.last_failure_kind = None
-        self.last_http_status = None
-        digest = hashlib.sha256(data).hexdigest()
+        accept = None if owner is None else (lambda data: self._accepts(data, owner))
+        data = (
+            wait_valid_art(self._image_path, accept=accept)
+            if wait
+            else read_valid_art(self._image_path, accept=accept)
+        )
+        if data is None:
+            self.last_failure_kind = "no-file"
+            return None
         if owner is not None:
             with self._lock:
-                self._owners.setdefault(digest, owner)
-        with self._lock:
-            cached = self._cache.get(digest)
-        if cached and time.monotonic() - cached[1] < UPLOAD_TTL:
-            return cached[0]
-        url = self._upload(data)
-        if url:
-            self.last_failure_kind = None
-            self.last_http_status = None
-            with self._lock:
-                self._cache[digest] = (url, time.monotonic())
-        return url
+                self._owners.setdefault(hashlib.sha256(data).hexdigest(), owner)
+        self.last_failure_kind = None
+        return f"{url}/art"
 
-    def cache_info(self) -> list[tuple[str, float]]:
-        now = time.monotonic()
-        # snapshot the dict under the lock: the art thread mutates the cache
-        # (uploads) while the TUI iterates it
-        with self._lock:
-            return [(d[:12], now - t) for d, (_, t) in self._cache.items()]
-
-    def _upload(self, data: bytes) -> str | None:
-        boundary = uuid.uuid4().hex
-        body = b"".join((
-            f"--{boundary}\r\n".encode(),
-            b'Content-Disposition: form-data; name="reqtype"\r\n\r\n',
-            b"fileupload",
-            f"\r\n--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="time"\r\n\r\n{UPLOAD_EXPIRY}'.encode(),
-            f"\r\n--{boundary}\r\n".encode(),
-            b'Content-Disposition: form-data; name="fileToUpload"; filename="cover.jpg"\r\n',
-            b"Content-Type: image/jpeg\r\n\r\n",
-            data,
-            f"\r\n--{boundary}--\r\n".encode(),
-        ))
-        attempts = UPLOAD_HTTP_RETRIES + 1
-        for attempt in range(1, attempts + 1):
-            request = urllib.request.Request(
-                UPLOAD_URL,
-                data=body,
-                headers={
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    "User-Agent": UPLOAD_USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Referer": "https://litterbox.catbox.moe/",
-                    "Origin": "https://litterbox.catbox.moe",
-                },
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    url = response.read().decode("utf-8", "replace").strip()
-            except urllib.error.HTTPError as exc:
-                try:
-                    err_body = exc.read(UPLOAD_HTTP_FAILURE_BODY_CAPTURE).decode("utf-8", "replace").strip()
-                except Exception:
-                    err_body = ""
-                if exc.code < 500 or attempt >= attempts:
-                    self.last_http_status = exc.code
-                    self.last_failure_kind = "network"
-                    log.warning(
-                        "cover art upload rejected: HTTP %s from litterbox%s",
-                        exc.code, (f"; body: {err_body!r}" if err_body else " (no body)"),
-                    )
-                    return None
-                # transient server-side flake (litterbox 500s on valid uploads):
-                # back off briefly and retry, 4xx still fails fast
-                self._retry_pause(attempt, f"HTTP {exc.code}")
-                continue
-            except (urllib.error.URLError, OSError) as exc:
-                if attempt >= attempts:
-                    log.warning("cover art upload failed: %s", exc)
-                    self.last_failure_kind = "network"
-                    return None
-                self._retry_pause(attempt, str(exc))
-                continue
-            if not url.startswith("https://"):
-                log.warning("unexpected upload response: %r", url)
-                self.last_failure_kind = "network"
-                return None
-            if not self._verify(url):
-                log.warning("uploaded cover art not reachable yet: %s", url)
-                self.last_failure_kind = "network"
-                return None
-            log.info("uploaded cover art: %s", url)
-            return url
-        return None
-
-    def _retry_pause(self, attempt: int, cause: str) -> None:
-        delay = UPLOAD_HTTP_RETRY_BACKOFF * attempt
-        log.info(
-            "litterbox upload failed (%s), retrying (%d/%d) in %gs",
-            cause, attempt, UPLOAD_HTTP_RETRIES, delay,
-        )
-        time.sleep(delay)
-
-    def _verify(self, url: str) -> bool:
-        deadline = time.monotonic() + UPLOAD_VERIFY_TIMEOUT
-        request = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": UPLOAD_USER_AGENT}
-        )
-        while True:
-            try:
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    if response.status == 200:
-                        return True
-            except (urllib.error.URLError, OSError):
-                pass
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.5)
 
 def norm_text(value: str) -> str:
     return "".join(
@@ -323,7 +210,7 @@ class SpotifyLookup:
         if url:
             log.info("artwork from Spotify: %s", url)
         else:
-            log.info("no Spotify match for %r, falling back to litterbox upload", title)
+            log.info("no Spotify match for %r", title)
         return url
 
     @staticmethod
@@ -382,7 +269,7 @@ class DeezerLookup:
         if url:
             log.info("artwork from Deezer: %s", url)
         else:
-            log.info("no Deezer match for %r, falling back to litterbox upload", title)
+            log.info("no Deezer match for %r", title)
         return url
 
     @staticmethod
@@ -407,125 +294,83 @@ class DeezerLookup:
 
 
 class ArtworkResolver:
-    """Resolves cover art per track, preferring iTunes (optional) then uploads.
+    """Resolves cover art per track: local file via tunnel, then searches.
 
-    Failure kinds are handled differently on purpose:
-    - "no-file": the -ca file is absent/empty/placeholder — no network abuse,
-      so the next heartbeat lookup may retry immediately (no gate armed).
-    - "network": litterbox (or iTunes) actively failed — arms a cooldown
-      split by failure class: 4xx refusals (412 rate-limit / 403 forbidden)
-      get the full UPLOAD_RETRY (60s); 5xx flakes and connection errors
-      get UPLOAD_RETRY_TRANSIENT (20s). Reaching 3 strikes extends either
-      class to the 300s extended cooldown.
+    Resolution chain per track: local -ca file served through the
+    Cloudflare tunnel → iTunes Search (if enabled) → Spotify Web API (if
+    credentials are configured) → Deezer public search (if enabled). The
+    first source that returns a URL wins. Nothing is uploaded anywhere.
 
-    Resolution chain per track: iTunes Search (if enabled) → Spotify Web
-    API (if credentials are configured) → Deezer public search (if
-    enabled) → litterbox upload. The first source that returns a URL
-    wins; misses move down the chain. The network cooldown gates only
-    the final upload step — search sources are queried even during a
-    cooldown, so a track change is never denied art the searches could
-    have served.
+    The only failure kind is "no-file" (tunnel not ready, or the cover
+    file is absent/empty/placeholder/stale): the next heartbeat retries.
+    Cached URLs carry the tunnel generation, so a cloudflared restart
+    invalidates them instead of leaving Discord with a dead tunnel host.
     """
 
     def __init__(
         self,
-        uploader: ImageUploader,
+        local: LocalArtSource,
         itunes: bool = False,
         spotify: "SpotifyLookup | None" = None,
         deezer: "DeezerLookup | None" = None,
     ):
-        self.uploader = uploader
+        self.local = local
         self.itunes = itunes
         self.spotify = spotify
         self.deezer = deezer
-        self._cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._cache: dict[tuple[str, str], tuple[str, float, int]] = {}
         self._lock = threading.Lock()
         self.last_failure_kind: str | None = None
-        self._last_fail = 0.0
-        self._gate_seconds = UPLOAD_RETRY
-        self._network_strikes = 0
 
-    def cached_url(self, meta: dict) -> str | None:
-        """Cache-only lookup for the worker loop: no file reads, no network,
-        no gate arming — safe to call any time; the art thread owns the
-        blocking resolution."""
-        key = (meta.get("title") or "", meta.get("artist") or "")
+    def _cached(self, key: tuple[str, str], now: float) -> str | None:
         with self._lock:
             cached = self._cache.get(key)
-        if cached and time.monotonic() - cached[1] < UPLOAD_TTL:
+        if (
+            cached
+            and now - cached[1] < ART_TTL
+            and cached[2] == self.local.tunnel.generation
+        ):
             return cached[0]
         return None
+
+    def cached_url(self, meta: dict) -> str | None:
+        """Cache-only lookup for the worker loop: no file reads, no network —
+        safe to call any time; the art thread owns blocking resolution."""
+        key = (meta.get("title") or "", meta.get("artist") or "")
+        return self._cached(key, time.monotonic())
 
     def url_for(self, meta: dict, image_path: Path, wait: bool = True) -> str | None:
         title = meta.get("title") or ""
         artist = meta.get("artist") or ""
         key = (title, artist)
         now = time.monotonic()
-        with self._lock:
-            cached = self._cache.get(key)
-        if cached and now - cached[1] < UPLOAD_TTL:
+        cached = self._cached(key, now)
+        if cached:
             self.last_failure_kind = None
-            return cached[0]
-        url = self._lookup_itunes(title, artist) if self.itunes else None
+            return cached
+        # uxplay keeps the previous track's cover in the -ca file until the
+        # new one arrives; a cover first accepted for another album is stale
+        # and must not be served under this track
+        owner = (meta.get("album") or title).strip().lower()
+        url = self.local.url_for(wait=wait, owner=owner)
+        if not url and self.itunes:
+            url = self._lookup_itunes(title, artist)
         if not url and self.spotify is not None:
             url = self.spotify.lookup(title, artist)
         if not url and self.deezer is not None:
             url = self.deezer.lookup(title, artist)
-        if not url:
-            if time.monotonic() - self._last_fail < self._gate_seconds:
-                # network cooldown: the searches above never touch litterbox,
-                # so they run regardless — only the upload step waits out the
-                # gate. No attempt, no re-arm: the original failure's kind and
-                # strikes stay in place for the next real attempt.
-                return None
-            # uxplay keeps the previous track's cover in the -ca file until the
-            # new one arrives; a cover first accepted for another album is
-            # stale and must not be uploaded under this track
-            owner = (meta.get("album") or title).strip().lower()
-            url = self.uploader.url_for(image_path, wait=wait, owner=owner)
         if url:
             with self._lock:
-                self._cache[key] = (url, time.monotonic())
+                self._cache[key] = (url, time.monotonic(), self.local.tunnel.generation)
             self.last_failure_kind = None
-            self.last_http_status = None
-            self._network_strikes = 0
-            self._gate_seconds = UPLOAD_RETRY
             return url
-        kind = self.uploader.last_failure_kind
-        self.last_failure_kind = kind
-        self.last_http_status = self.uploader.last_http_status if kind == "network" else None
-        if kind == "network":
-            # genuine server-side failure: arm the network cooldown;
-            # placeholder-only states retry at the next heartbeat.
-            # 4xx refusals (rate-limited/forbidden) keep the long backoff —
-            # hammering them prolongs the block; 5xx flakes and connection
-            # errors are transient and retry sooner
-            self._network_strikes += 1
-            status = self.uploader.last_http_status
-            refusal = status is not None and status < 500
-            self._gate_seconds = UPLOAD_RETRY if refusal else UPLOAD_RETRY_TRANSIENT
-            if self._network_strikes >= UPLOAD_GATE_EXTENDED_STRIKES and self._gate_seconds < UPLOAD_GATE_EXTENDED_SECONDS:
-                self._gate_seconds = UPLOAD_GATE_EXTENDED_SECONDS
-                log.warning(
-                    "cover art upload failing repeatedly (%d strikes); cooldown extended to %ds",
-                    self._network_strikes, int(UPLOAD_GATE_EXTENDED_SECONDS),
-                )
-            self._last_fail = now
-        with self._lock:
-            cached = self._cache.get(key)
-        return cached[0] if cached and now - cached[1] < UPLOAD_TTL else None
+        self.last_failure_kind = self.local.last_failure_kind or "no-file"
+        return None
 
     def cache_info(self) -> list[tuple[str, float]]:
         now = time.monotonic()
         with self._lock:
-            return [(f"{k[0][:20]}|{k[1][:20]}", now - t) for k, (_, t) in self._cache.items()]
-
-    def retry_gate_remaining(self) -> float:
-        with self._lock:
-            if self._last_fail <= 0.0:
-                return 0.0
-            wait = self._gate_seconds - (time.monotonic() - self._last_fail)
-        return max(0.0, wait)
+            return [(f"{k[0][:20]}|{k[1][:20]}", now - t) for k, (_, t, _) in self._cache.items()]
 
     def _lookup_itunes(self, title: str, artist: str) -> str | None:
         if not title:
@@ -555,13 +400,13 @@ class ArtworkResolver:
                 url = art.replace("100x100bb", "1000x1000bb")
                 log.info("artwork from iTunes: %s", url)
                 return url
-        log.info("no iTunes match for %r, falling back to litterbox upload", title)
+        log.info("no iTunes match for %r", title)
         return None
 
 
 class ArtWorker:
-    """Dedicated thread for all blocking artwork work: art-settle polling,
-    uploads, verification, gate backoff.
+    """Dedicated thread for all blocking artwork work: art-settle polling
+    and the iTunes/Spotify/Deezer search requests.
 
     The worker loop stays free: it submits requests via request() (a
     cache-only lookup decides whether one is needed) and receives results
