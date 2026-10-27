@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import logging
 import hashlib
 import itertools
@@ -20,7 +19,6 @@ from .constants import (
     DEEZER_SEARCH_URL,
     MIN_ART_BYTES,
     ART_SETTLE_TIMEOUT,
-    SPOTIFY_TOKEN_MARGIN,
 )
 
 
@@ -110,128 +108,6 @@ def norm_text(value: str) -> str:
     )
 
 
-class SpotifyLookup:
-    """Fallback art source: Spotify Web API via the client-credentials flow.
-
-    Needs a free Spotify application's client id + secret (no scopes —
-    public catalog search only). The access token is cached until
-    SPOTIFY_TOKEN_MARGIN before it expires; the track match reuses the
-    iTunes rules (normalized title equality + artist-token overlap) and
-    returns the largest album image (640px, i.scdn.co — public CDN)."""
-
-    TOKEN_URL = "https://accounts.spotify.com/api/token"
-    SEARCH_URL = "https://api.spotify.com/v1/search"
-
-    def __init__(self, client_id: str, client_secret: str):
-        self._client_id = client_id
-        self._client_secret = client_secret
-        self._token: str | None = None
-        self._token_exp = 0.0
-        self._lock = threading.Lock()
-        # set to the refusal body when the API denies the search at the
-        # policy level (HTTP 403 — e.g. the app owner lacks the active
-        # Spotify Premium subscription the Web API requires): every later
-        # lookup would fail identically, so the source gives up for the run
-        self._disabled: str | None = None
-
-    def _access_token(self) -> str | None:
-        with self._lock:
-            if self._token and time.monotonic() < self._token_exp:
-                return self._token
-        credentials = base64.b64encode(
-            f"{self._client_id}:{self._client_secret}".encode()
-        ).decode()
-        request = urllib.request.Request(
-            self.TOKEN_URL,
-            data=urllib.parse.urlencode({"grant_type": "client_credentials"}).encode(),
-            headers={
-                "Authorization": f"Basic {credentials}",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "User-Agent": "airplay-presence/1.0",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                data = json.loads(response.read())
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            log.warning("spotify token request failed: %s", exc)
-            return None
-        token = data.get("access_token")
-        if not token:
-            log.warning("spotify token response had no access_token: %r", data)
-            return None
-        expires = max(0.0, float(data.get("expires_in") or 3600) - SPOTIFY_TOKEN_MARGIN)
-        with self._lock:
-            self._token = token
-            self._token_exp = time.monotonic() + expires
-        return token
-
-    def lookup(self, title: str, artist: str) -> str | None:
-        if self._disabled:
-            return None
-        if not title:
-            return None
-        token = self._access_token()
-        if not token:
-            return None
-        params = urllib.parse.urlencode(
-            {"type": "track", "limit": "5", "q": f'track:"{title}" artist:"{artist}"'}
-        )
-        request = urllib.request.Request(
-            f"{self.SEARCH_URL}?{params}",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "airplay-presence/1.0"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                data = json.loads(response.read())
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read(500).decode("utf-8", "replace").strip()
-            except Exception:
-                pass
-            if exc.code == 403:
-                self._disabled = detail or "HTTP 403"
-                log.warning(
-                    "spotify search forbidden (HTTP 403): %s — disabling the spotify fallback for this run",
-                    self._disabled,
-                )
-            else:
-                log.warning(
-                    "spotify search failed: HTTP %s%s",
-                    exc.code, f"; body: {detail!r}" if detail else "",
-                )
-            return None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            log.warning("spotify search failed: %s", exc)
-            return None
-        url = self._pick(data, title, artist)
-        if url:
-            log.info("artwork from Spotify: %s", url)
-        else:
-            log.info("no Spotify match for %r", title)
-        return url
-
-    @staticmethod
-    def _pick(data: dict, title: str, artist: str) -> str | None:
-        want_title = norm_text(title)
-        artist_tokens = {t for t in re.split(r"\W+", artist.lower()) if len(t) >= 3}
-        for item in data.get("tracks", {}).get("items", []):
-            if norm_text(item.get("name", "")) != want_title:
-                continue
-            names = " ".join(a.get("name", "") for a in item.get("artists", [])).lower()
-            if artist_tokens and not any(tok in names for tok in artist_tokens):
-                continue
-            images = item.get("album", {}).get("images") or []
-            if not images:
-                continue
-            best = max(images, key=lambda im: im.get("width") or 0)
-            if best.get("url"):
-                return best["url"]
-        return None
-
-
 class DeezerLookup:
     """Fallback art source: Deezer's public search API (keyless, no account).
 
@@ -297,9 +173,9 @@ class ArtworkResolver:
     """Resolves cover art per track: local file via tunnel, then searches.
 
     Resolution chain per track: local -ca file served through the
-    Cloudflare tunnel → iTunes Search (if enabled) → Spotify Web API (if
-    credentials are configured) → Deezer public search (if enabled). The
-    first source that returns a URL wins. Nothing is uploaded anywhere.
+    Cloudflare tunnel → iTunes Search (if enabled) → Deezer public search
+    (if enabled). The first source that returns a URL wins. Nothing is
+    uploaded anywhere.
 
     The only failure kind is "no-file" (tunnel not ready, or the cover
     file is absent/empty/placeholder/stale): the next heartbeat retries.
@@ -311,12 +187,10 @@ class ArtworkResolver:
         self,
         local: LocalArtSource,
         itunes: bool = False,
-        spotify: "SpotifyLookup | None" = None,
         deezer: "DeezerLookup | None" = None,
     ):
         self.local = local
         self.itunes = itunes
-        self.spotify = spotify
         self.deezer = deezer
         self._cache: dict[tuple[str, str], tuple[str, float, int]] = {}
         self._lock = threading.Lock()
@@ -355,8 +229,6 @@ class ArtworkResolver:
         url = self.local.url_for(wait=wait, owner=owner)
         if not url and self.itunes:
             url = self._lookup_itunes(title, artist)
-        if not url and self.spotify is not None:
-            url = self.spotify.lookup(title, artist)
         if not url and self.deezer is not None:
             url = self.deezer.lookup(title, artist)
         if url:
@@ -406,7 +278,7 @@ class ArtworkResolver:
 
 class ArtWorker:
     """Dedicated thread for all blocking artwork work: art-settle polling
-    and the iTunes/Spotify/Deezer search requests.
+    and the iTunes/Deezer search requests.
 
     The worker loop stays free: it submits requests via request() (a
     cache-only lookup decides whether one is needed) and receives results

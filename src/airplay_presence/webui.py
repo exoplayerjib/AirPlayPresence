@@ -11,6 +11,7 @@ from .config import (
     ROTATION_MAX_INTERVAL, ROTATION_MIN_INTERVAL, STATUS_DISPLAY_OPTIONS, SLOTS, valid_source,
     PresenceConfig,
 )
+from .constants import ART_SERVER_MAX_CONCURRENT
 from .state import AppState
 
 
@@ -392,7 +393,14 @@ def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
 
     cloudflared forwards public requests here, so this must never share the
     web UI's port — /config writes and /state stay unreachable from outside.
+    The endpoint is effectively public (Discord's proxied asset URLs embed
+    the tunnel URL, so anyone who can see the presence can copy it), hence
+    the hard concurrency cap: ThreadingHTTPServer spawns a thread per
+    connection, and without the cap one copied URL could exhaust the host
+    by flooding /art.
     """
+
+    slots = threading.BoundedSemaphore(ART_SERVER_MAX_CONCURRENT)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -402,19 +410,25 @@ def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
             if self.path.split("?", 1)[0] != "/art":
                 self.send_error(404)
                 return
-            try:
-                data = image_path.read_bytes()
-            except OSError:
-                data = b""
-            if not valid_art_bytes(data):
-                self.send_error(404)
+            if not slots.acquire(blocking=False):
+                self.send_error(503)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                try:
+                    data = image_path.read_bytes()
+                except OSError:
+                    data = b""
+                if not valid_art_bytes(data):
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            finally:
+                slots.release()
 
         def do_POST(self) -> None:
             self.send_error(404)

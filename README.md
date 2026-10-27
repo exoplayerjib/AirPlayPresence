@@ -11,7 +11,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **Self-contained AirPlay server** — spawns `uxplay` itself as a headless, audio-only receiver (no mirroring window); just pick it from the AirPlay menu on your device.
 - **Discord Rich Presence** — "Listening to Apple Music" with cover art and a live elapsed / remaining timer.
 - **Editable presence lines** — choose what goes on each of the four Discord lines (title / artist / album / album artist / genre / fixed text) and what the member-list badge shows, right from the web UI. Saved across restarts.
-- **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes, Spotify, and Deezer lookups cover tracks with no usable local file.
+- **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes and Deezer lookups cover tracks with no usable local file.
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
 - **Local web page** — cover art, track info, and a progress bar at `http://127.0.0.1:8080`.
@@ -77,7 +77,7 @@ cd AirPlayPresence
 ./run.sh YOUR_APPLICATION_ID
 ```
 
-`run.sh` creates the virtualenv, installs the package (deps come from `pyproject.toml`), stores the token in `.client-id` (repo-local, gitignored, mode 600), and launches the app. Spotify credentials work the same way once, then persist: `./run.sh --spotify-id ID --spotify-secret SECRET` stores them in `.spotify-client-id`/`.spotify-client-secret`; after that a plain `./run.sh` picks them up (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET` env still override). Next time just:
+`run.sh` creates the virtualenv, installs the package (deps come from `pyproject.toml`), stores the token in `.client-id` (repo-local, gitignored, mode 600), and launches the app. Next time just:
 
 ```bash
 ./run.sh                     # uses the stored token
@@ -146,9 +146,7 @@ Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 | `--no-tunnel` | — | Disable the Cloudflare tunnel; only optional search sources supply art |
 | `--tunnel-port N` | 8081 | Localhost port for the art-only server exposed through the tunnel |
 | `--itunes-art` | — | Look up cover art on iTunes when no local cover is available |
-| `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when the local file/iTunes/Spotify have no art |
-| `--spotify-client-id` / `$SPOTIFY_CLIENT_ID` | — | Spotify app client ID; enables the Spotify cover-art fallback (needs `--spotify-client-secret` too) |
-| `--spotify-client-secret` / `$SPOTIFY_CLIENT_SECRET` | — | Spotify app client secret |
+| `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when the local file/iTunes have no art |
 | `--meta-file` / `--image-file` | `/tmp/uxplay/…` | uxplay output file paths |
 | `--config PATH` | `~/.config/airplay-presence/config.json` | Presence-lines config |
 | `--min-interval S` | 5 | Minimum seconds between Discord updates; the presence is also re-sent at this cadence even when unchanged |
@@ -190,7 +188,7 @@ journalctl --user -u airplaypresence.service -f
 - **Server doesn't appear on the phone** — check the firewall section above; verify mDNS is running (`systemctl status avahi-daemon`).
 - **Connects but no sound** — missing GStreamer audio plugins; install `gstreamer1.0-libav` and the plugin for your audio server (PipeWire/Pulse/ALSA).
 - **No countdown timer in Discord** — progress data only exists for **audio-only (ALAC)** streaming, which is how Apple Music streams by default. Screen-mirroring (AAC) provides none — the presence still shows track info, just without times.
-- **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art`, Spotify credentials (`--spotify-client-id`/`--spotify-client-secret` or `$SPOTIFY_CLIENT_ID`/`$SPOTIFY_CLIENT_SECRET`), and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.
+- **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art` and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.
 - **Presence stops updating** — the Discord desktop app must be running on the same machine; sends are rate-limited to stay within Discord's limits (deferred sends are logged).
 
 ## Limitations

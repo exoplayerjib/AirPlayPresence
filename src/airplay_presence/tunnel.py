@@ -101,7 +101,7 @@ class CloudflareTunnel:
         except FileNotFoundError:
             log.warning(
                 "cloudflared not found on PATH; local cover art will not be served to Discord "
-                "(install cloudflared, or rely on the iTunes/Spotify/Deezer search sources)"
+                "(install cloudflared, or rely on the iTunes/Deezer search sources)"
             )
             self._set(None, "cloudflared not found")
             return False

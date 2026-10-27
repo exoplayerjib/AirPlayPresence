@@ -1,6 +1,7 @@
 from __future__ import annotations
 import collections
 import logging
+import os
 import queue
 import shutil
 import signal
@@ -14,7 +15,7 @@ from pathlib import Path
 from watchdog.observers import Observer
 
 from .ringlog import RingBufferHandler
-from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, LocalArtSource, SpotifyLookup
+from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, LocalArtSource
 from .cli import parse_args
 from .config import PresenceConfig
 from .mpris import MPRIS_AVAILABLE, MprisServer
@@ -65,6 +66,13 @@ def _attach_log_file(args) -> None:
         return
     path = Path(args.log).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Owner-only permissions: this log persists the public tunnel URL and
+    # the full listening history. os.open creates atomically at 0600 (the
+    # umask can only narrow that), and the chmod also tightens a file that
+    # already existed with looser permissions.
+    fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    os.close(fd)
+    os.chmod(str(path), 0o600)
     handler = logging.FileHandler(path, mode="a", encoding="utf-8")
     handler.setLevel(logging.DEBUG)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"))
@@ -121,14 +129,6 @@ def main() -> int:
     failed = threading.Event()
     crashed = threading.Event()
     debouncer = Debouncer(args.debounce, jobs.put)
-    spotify = None
-    if args.spotify_client_id and args.spotify_client_secret:
-        spotify = SpotifyLookup(args.spotify_client_id, args.spotify_client_secret)
-        log.info("spotify cover-art fallback enabled")
-    elif args.spotify_client_id or args.spotify_client_secret:
-        log.warning(
-            "spotify fallback needs both a client id and a client secret; disabled"
-        )
     art_server = None
     tunnel = CloudflareTunnel(args.tunnel_port, enabled=not args.no_tunnel)
     if not args.no_tunnel:
@@ -138,7 +138,6 @@ def main() -> int:
     artwork = ArtworkResolver(
         LocalArtSource(tunnel, image_path),
         itunes=args.itunes_art,
-        spotify=spotify,
         deezer=DeezerLookup() if args.deezer_art else None,
     )
     art_worker = ArtWorker(artwork, image_path, jobs.put, stop_event)
@@ -296,10 +295,12 @@ def main() -> int:
         stop_event.set()
         worker.join(timeout=5)
         art_worker.join(timeout=5)
+        # public route first, origin second: tearing down the tunnel before
+        # the art server avoids serving 502s through a still-live endpoint
+        tunnel.shutdown()
         if art_server is not None:
             art_server.shutdown()
             art_server.server_close()
-        tunnel.shutdown()
         if ui_server is not None:
             ui_server.shutdown()
             ui_server.server_close()

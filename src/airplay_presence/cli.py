@@ -20,17 +20,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--deezer-art",
         action="store_true",
-        help="also look up cover art on Deezer (keyless, no account) when the local file/iTunes/Spotify have no art",
-    )
-    parser.add_argument(
-        "--spotify-client-id",
-        default=os.environ.get("SPOTIFY_CLIENT_ID"),
-        help="Spotify app client ID for the cover-art fallback between iTunes and Deezer (defaults to $SPOTIFY_CLIENT_ID)",
-    )
-    parser.add_argument(
-        "--spotify-client-secret",
-        default=os.environ.get("SPOTIFY_CLIENT_SECRET"),
-        help="Spotify app client secret for the cover-art fallback (defaults to $SPOTIFY_CLIENT_SECRET)",
+        help="also look up cover art on Deezer (keyless, no account) when the local file/iTunes have no art",
     )
     parser.add_argument("--port", type=int, default=None, help="AirPlay TCP port for uxplay (default: uxplay's legacy port set)")
     parser.add_argument("--name", default="AirPlayPresence", help="AirPlay server name shown on clients (default: AirPlayPresence)")
@@ -56,4 +46,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.client_id and not args.dry_run:
         parser.error("--client-id (or DISCORD_CLIENT_ID) is required")
+    if args.tunnel_port == args.ui_port and not args.no_tunnel and not args.no_ui:
+        parser.error(
+            "--tunnel-port must differ from --ui-port: the tunnel would expose the web UI (/config writes) to the internet"
+        )
     return args
