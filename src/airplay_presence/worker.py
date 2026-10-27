@@ -112,7 +112,7 @@ def run_worker(
         return (meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "")
 
     def send_update(meta: dict, wait_progress: bool, throttle: float | None = None, force: bool = False) -> None:
-        nonlocal last_identity, last_seen_position, timer_pending, pending_prior, current_meta, current_image, last_payload
+        nonlocal last_identity, last_seen_position, timer_pending, pending_prior, current_meta, current_image, last_payload, last_tunnel_gen
         last_seen_position = None
         identity = identity_of(meta)
         changed = identity != last_identity
@@ -136,6 +136,8 @@ def run_worker(
         state.set_now_playing(meta, image_url)
         current_meta = meta
         current_image = image_url
+        # the payload's art (or its absence) reflects this endpoint generation
+        last_tunnel_gen = artwork.tunnel_generation
         if mpris is not None:
             mpris.publish(meta, image_url, paused=False)
         mapping = config.get()
@@ -218,6 +220,7 @@ def run_worker(
     last_job_at = 0.0
     rot_idx = 0
     last_rotation = time.monotonic()
+    last_tunnel_gen = artwork.tunnel_generation
 
     def status_line_for(mapping: dict) -> str:
         order = mapping.get("status_rotation_order") or []
@@ -299,6 +302,27 @@ def run_worker(
             if current_meta is not None and meta_path.exists():
                 log.info("track seek detected, updating presence timer")
                 send_update(current_meta, wait_progress=False, throttle=RESUME_THROTTLE, force=True)
+        elif (
+            active
+            and current_meta is not None
+            and artwork.tunnel_generation != last_tunnel_gen
+        ):
+            # tunnel endpoint changed (ready / lost / restarted): refresh the
+            # art now instead of waiting for the next heartbeat, so a track
+            # that started during tunnel warmup gets its cover the moment the
+            # endpoint comes up. A warm cache hit rides the usual art job; a
+            # miss goes to the art thread, which sees the new endpoint.
+            last_tunnel_gen = artwork.tunnel_generation
+            log.debug("tunnel endpoint changed (gen %s), refreshing cover art", last_tunnel_gen)
+            image_url = artwork.cached_url(current_meta)
+            if image_url is None:
+                art_worker.request(current_meta)
+            else:
+                jobs.put((
+                    "art",
+                    (current_meta.get("title") or "", current_meta.get("artist") or ""),
+                    image_url,
+                ))
         elif (
             last_payload is not None
             and bridge.idle_for() >= bridge.min_interval

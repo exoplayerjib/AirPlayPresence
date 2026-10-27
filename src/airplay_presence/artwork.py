@@ -213,6 +213,14 @@ class ArtworkResolver:
         key = (meta.get("title") or "", meta.get("artist") or "")
         return self._cached(key, time.monotonic())
 
+    @property
+    def tunnel_generation(self) -> int:
+        """Current tunnel endpoint generation: bumped on every public-URL
+        change (ready / lost / restart), constant while the tunnel is
+        disabled. The worker watches it so an endpoint change refreshes art
+        immediately instead of waiting for the next heartbeat."""
+        return self.local.tunnel.generation
+
     def url_for(self, meta: dict, image_path: Path, wait: bool = True) -> str | None:
         title = meta.get("title") or ""
         artist = meta.get("artist") or ""
