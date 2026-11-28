@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import json
 import threading
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -270,12 +271,142 @@ tick();
 </html>
 """
 
+class WebUIManager:
+    """Lazily-started local web UI (off until the user asks for it).
+
+    The HTTP server binds `127.0.0.1:<port>` on the first start()/launch()
+    and stays up until stop() or process exit. Nothing is exposed before
+    that: no port is bound, no browser opens. The tunnel never points here.
+    """
+
+    def __init__(
+        self,
+        port: int,
+        state: AppState,
+        image_path: Path,
+        config: PresenceConfig,
+        on_config_change,
+        enabled: bool = True,
+        no_browser: bool = False,
+    ) -> None:
+        self.port = port
+        self.enabled = enabled
+        # --no-browser: the server may still be started, but never a browser tab
+        self.no_browser = no_browser
+        self._state = state
+        self._image_path = image_path
+        self._config = config
+        self._on_config_change = on_config_change
+        self._server: ThreadingHTTPServer | None = None
+        self._lock = threading.Lock()
+        self._error: str | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def last_error(self) -> str | None:
+        return self._error
+
+    def url_if_running(self) -> str | None:
+        return self.url if self._server is not None else None
+
+    @property
+    def browser_allowed(self) -> bool:
+        return not self.no_browser
+
+    def status(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "running": self.running,
+            "url": self.url,
+            "error": self._error,
+        }
+
+    def start(self) -> bool:
+        """Bind and serve. Idempotent; returns True when the UI is running."""
+        if not self.enabled:
+            return False
+        with self._lock:
+            if self._server is not None:
+                return True
+            errors: list[str] = []
+            server = make_ui_server(
+                self.port,
+                self._state,
+                self._image_path,
+                self._config,
+                self._on_config_change,
+                errors=errors,
+            )
+            if server is None:
+                self._error = errors[-1] if errors else f"cannot bind port {self.port}"
+                return False
+            self._server = server
+            self._error = None
+            return True
+
+    def open_browser(self, wait: bool = False) -> bool:
+        """Start the server if needed, then open it in the default browser.
+
+        Returns True when the UI is being served (even if --no-browser made
+        the browser step a no-op).
+        """
+        if not self.start():
+            return False
+        if self.no_browser:
+            return True
+        url = self.url
+
+        def _open() -> None:
+            try:
+                webbrowser.open(url)
+            except Exception as exc:  # pragma: no cover - browser env dependent
+                log.warning("could not open a browser for %s: %s", url, exc)
+
+        thread = threading.Thread(target=_open, name="webui-browser", daemon=True)
+        thread.start()
+        if wait:
+            thread.join(timeout=5)
+        return True
+
+    def launch(self) -> str | None:
+        """TUI entry point: start + open the browser; returns the URL served."""
+        return self.url if self.open_browser() else None
+
+    def stop(self) -> None:
+        with self._lock:
+            server = self._server
+            self._server = None
+        if server is None:
+            return
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception as exc:
+            log.debug("web ui shutdown: %s", exc)
+        log.info("web ui stopped")
+
+    # context-manager conveniences used by the shutdown path
+    def __enter__(self) -> "WebUIManager":  # pragma: no cover - sugar
+        return self
+
+    def __exit__(self, *exc_info) -> None:  # pragma: no cover - sugar
+        self.stop()
+
+
 def make_ui_server(
     port: int,
     state: AppState,
     image_path: Path,
     config: PresenceConfig,
     on_config_change,
+    errors: "list[str] | None" = None,
 ) -> ThreadingHTTPServer | None:
     def art_stamp() -> str:
         """Fingerprint of the -ca cover file (size+mtime_ns, "" while absent)
@@ -381,9 +512,11 @@ def make_ui_server(
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
-        log.warning("web ui disabled: cannot bind port %d (%s)", port, exc)
+        log.warning("web ui unavailable: cannot bind port %d (%s)", port, exc)
+        if errors is not None:
+            errors.append(str(exc))
         return None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, daemon=True, name="webui").start()
     log.info("web ui at http://127.0.0.1:%d", port)
     return server
 

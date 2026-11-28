@@ -25,15 +25,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=None, help="AirPlay TCP port for uxplay (default: uxplay's legacy port set)")
     parser.add_argument("--name", default="AirPlayPresence", help="AirPlay server name shown on clients (default: AirPlayPresence)")
     parser.add_argument("--ui-port", type=int, default=8080, help="port for the local web UI (default 8080)")
-    parser.add_argument("--no-ui", action="store_true", help="disable the local web UI")
+    parser.add_argument("--no-ui", action="store_true", help="disable the local web UI entirely (no on-demand start either)")
+    parser.add_argument(
+        "--web-ui",
+        action="store_true",
+        help="start the local web UI at launch (default: it stays off until launched from the TUI or the button is used)",
+    )
     parser.add_argument("--no-mpris", action="store_true", help="do not expose an MPRIS media player on D-Bus")
-    parser.add_argument("--no-browser", action="store_true", help="do not open the web UI in a browser on startup")
+    parser.add_argument("--no-browser", action="store_true", help="do not open the web UI in a browser when it is started")
+    parser.add_argument(
+        "--allow-no-tunnel",
+        action="store_true",
+        help="publish Discord presence immediately even if the cover-art tunnel is not ready yet (skips the startup approval prompt)",
+    )
     parser.add_argument("--config", default=None, help="path for the presence-lines config (default ~/.config/airplay-presence/config.json)")
     parser.add_argument("--no-uxplay", action="store_true", help="do not spawn uxplay; watch files written by an externally started uxplay")
     parser.add_argument("--debounce", type=float, default=1.5, help="seconds to wait after the last metadata file event; rapid track changes within this window collapse into one update")
     parser.add_argument("--min-interval", type=float, default=5.0, help="minimum seconds between Discord updates; the presence is also re-sent at this cadence even when unchanged")
     parser.add_argument("--dry-run", action="store_true", help="log payloads instead of talking to Discord")
-    parser.add_argument("--no-tui", action="store_true", help="plain log output instead of the curses terminal UI (automatic when stdout is not a terminal)")
+    parser.add_argument("--no-tui", action="store_true", help="plain log output instead of the terminal UI (automatic when stdout is not a terminal)")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
         "--log",

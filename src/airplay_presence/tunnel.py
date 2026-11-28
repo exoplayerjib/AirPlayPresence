@@ -37,7 +37,7 @@ class CloudflareTunnel:
     a Cloudflare 5xx error page means the tunnel isn't established yet).
     """
 
-    def __init__(self, port: int, enabled: bool = True) -> None:
+    def __init__(self, port: int, enabled: bool = True, on_ready=None) -> None:
         self.port = port
         self.enabled = enabled
         self.url: str | None = None
@@ -47,11 +47,44 @@ class CloudflareTunnel:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._status = "disabled" if not enabled else "starting"
+        # fired (outside the lock) every time the endpoint becomes ready,
+        # including after a cloudflared restart; used to open the Discord
+        # presence gate and to refresh cached cover-art links
+        self._on_ready = on_ready
+
+    def set_on_ready(self, callback) -> None:
+        self._on_ready = callback
+
+    def mark_unavailable(self, status: str) -> None:
+        """Record a terminal startup failure (e.g. the art server could not bind).
+
+        Without this an enabled tunnel that never starts would report
+        "starting" forever, leaving the Discord gate waiting on it.
+        """
+        log.warning("cover-art tunnel unavailable: %s", status)
+        self._set(None, status)
 
     @property
     def status(self) -> str:
         with self._lock:
             return self._status
+
+    @property
+    def ready(self) -> bool:
+        with self._lock:
+            return self._status == "ready" and self.url is not None
+
+    def snapshot(self) -> dict:
+        """Lock-safe view for the terminal UI (never touches the child)."""
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "status": self._status,
+                "url": self.url,
+                "generation": self.generation,
+                "ready": self._status == "ready" and self.url is not None,
+                "port": self.port,
+            }
 
     def start(self) -> None:
         if not self.enabled:
@@ -78,13 +111,22 @@ class CloudflareTunnel:
                 proc.wait()
 
     def _set(self, url: str | None, status: str) -> None:
+        became_ready = False
         with self._lock:
             if url != self.url:
                 # any tunnel endpoint change (including losing it) invalidates
                 # resolver-cached URLs — a dead tunnel host must not be sent
                 self.generation += 1
+            if status == "ready" and url is not None and self._status != "ready":
+                became_ready = True
             self.url = url
             self._status = status
+        # outside the lock: the callback may call snapshot()/status
+        if became_ready and self._on_ready is not None:
+            try:
+                self._on_ready()
+            except Exception:
+                log.exception("tunnel ready callback failed")
 
     def _spawn(self) -> bool:
         try:
@@ -133,12 +175,23 @@ class CloudflareTunnel:
                 return
 
         threading.Thread(target=scan, name="cloudflared-scan", daemon=True).start()
-        found_event.wait(timeout=max(0.1, deadline - time.monotonic()))
+        # wait in slices so a cloudflared that dies immediately (bad network,
+        # blocked egress, missing flags) surfaces its state in ~1s instead of
+        # hanging the scrape deadline — the presence gate shows this status
+        while time.monotonic() < deadline and not self._stop.is_set():
+            if found_event.wait(timeout=0.25):
+                break
+            if proc.poll() is not None:
+                break
         if found[0] is not None:
             self._probe_loop(found[0])
             return True
-        log.warning("cloudflared did not report a tunnel URL within %gs", TUNNEL_URL_SCRAPE_TIMEOUT)
-        self._set(None, "no url")
+        if proc.poll() is not None:
+            log.warning("cloudflared exited (code %s) before reporting a tunnel URL", proc.returncode)
+            self._set(None, "cloudflared exited")
+        else:
+            log.warning("cloudflared did not report a tunnel URL within %gs", TUNNEL_URL_SCRAPE_TIMEOUT)
+            self._set(None, "no url")
         self._kill_proc()
         return False
 
@@ -179,8 +232,11 @@ class CloudflareTunnel:
                 return  # nothing to supervise; searches-only art for this run
             proc = self._proc
             if proc is None:
+                # the child never reported a URL: back off further each time
                 self._stop.wait(backoff)
+                backoff = min(backoff * 2, 60)
                 continue
+            backoff = TUNNEL_RESTART_BACKOFF
             # supervise: block until the child dies or we are stopping
             while not self._stop.is_set():
                 if proc.poll() is not None:

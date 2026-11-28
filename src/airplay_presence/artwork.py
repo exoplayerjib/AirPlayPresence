@@ -252,6 +252,44 @@ class ArtworkResolver:
         with self._lock:
             return [(f"{k[0][:20]}|{k[1][:20]}", now - t) for k, (_, t, _) in self._cache.items()]
 
+    def source_of(self, url: str | None) -> str:
+        """Human label for an art URL (used by the TUI cache submenu)."""
+        if not url:
+            return "-"
+        tunnel_url = self.local.tunnel.url
+        if tunnel_url and url.startswith(tunnel_url):
+            return "local (tunnel)"
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        if "mzstatic" in host or "itunes" in host:
+            return "iTunes"
+        if "dzcdn" in host or "deezer" in host:
+            return "Deezer"
+        return host or "external"
+
+    def cache_entries(self) -> list[dict]:
+        """Structured cache snapshot for the TUI's hidden art-cache submenu."""
+        now = time.monotonic()
+        generation = self.local.tunnel.generation
+        with self._lock:
+            items = list(self._cache.items())
+        rows: list[dict] = []
+        for (title, artist), (url, cached_at, cached_gen) in items:
+            age = now - cached_at
+            rows.append(
+                {
+                    "title": title or "-",
+                    "artist": artist or "-",
+                    "url": url,
+                    "source": self.source_of(url),
+                    "age": max(0.0, age),
+                    "ttl_left": max(0.0, ART_TTL - age),
+                    "generation": cached_gen,
+                    "current": cached_gen == generation and age < ART_TTL,
+                }
+            )
+        rows.sort(key=lambda row: row["age"])
+        return rows
+
     def _lookup_itunes(self, title: str, artist: str) -> str | None:
         if not title:
             return None

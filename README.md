@@ -14,8 +14,9 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes and Deezer lookups cover tracks with no usable local file.
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
-- **Local web page** — cover art, track info, and a progress bar at `http://127.0.0.1:8080`.
-- **Terminal UI** — live details view (track, exact Discord payload, session internals, cover-art cache) with a toggleable log side panel; `--no-tui` restores the plain log.
+- **Local web page on demand** — cover art, track info, progress bar and the presence-line settings at `http://127.0.0.1:8080`. Nothing is bound or opened until you ask for it (TUI button, `--web-ui`, or systemd with `--web-ui`).
+- **Terminal UI** — a responsive Textual dashboard with a centered now-playing hero and progress bar, live service pills, and a real log window you can scroll, filter, search and copy from. `--no-tui` restores the plain log.
+- **Tunnel-gated start** — Discord presence is not published until the cover-art tunnel is actually reachable, so the first presence always carries a working cover. Start without it any time with `A` in the TUI (or `--allow-no-tunnel`).
 
 ## Requirements
 
@@ -101,23 +102,42 @@ No bot, no OAuth, no token needed.
 
 (or directly: `.venv/bin/python -m airplay_presence --client-id YOUR_APPLICATION_ID`)
 
-The Now-Playing page opens in your browser automatically. On your phone:
+On your phone:
 
 1. Open **Apple Music** (or any audio app) and start playing.
 2. Tap the **AirPlay** icon → select your AirPlayPresence server (default name `AirPlayPresence`, change with `--name`).
 
 Discord updates within a couple of seconds — cover art, track, artist, album, and a live countdown. Pause or disconnect and the presence clears; resume and it comes back with the right timer.
 
-Useful without Discord too: `--dry-run` runs everything except the Discord connection (no client ID required).
+The terminal UI asks one question first: Discord presence stays **on hold** until the cover-art tunnel is reachable, so the first thing your friends see is never a broken cover. If the tunnel cannot come up (no `cloudflared`, blocked network), press **A** to start without it, or launch with `--allow-no-tunnel`.
+
+The web page is not opened automatically any more: press **W** in the terminal UI to start the server and open it, or pass `--web-ui` if you want it at launch (`--no-browser` to skip the browser tab).
+
+Useful without Discord too: `--dry-run` runs everything except the Discord connection (no client ID required, no tunnel wait).
 
 ## Terminal UI
 
-In a terminal the app opens a curses interface instead of the plain log:
+In a terminal the app opens a Textual dashboard instead of the plain log. It reflows down to ~60 columns and uses the full width when there is more room.
 
-- **Main pane** — live details: track & progress bar, the exact Discord payload (all four presence lines, art URL, start/end timers), and session internals (uxplay state, Discord connection, MPRIS, cover-art cache, config paths).
-- **Log button (L)** — opens the side panel with the live log (scrolleable; `G` re-follows the bottom). Press L again to close.
-- **Web UI button (W)** — opens the Now-Playing page in your browser.
-- **Q** quits cleanly. All footer buttons are mouse-clickable; `↑/↓/j/k` scrolls the main pane.
+```
+◆ AirPlayPresence  uxplay · pid 4821   tunnel · ready   discord · connected   mpris · ready   web · idle
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                      ●  NOW PLAYING                                              │
+│                          Bohemian Rhapsody (Remastered 2011)                                     │
+│                              Queen · A Night at the Opera                                        │
+│                  ████████████████████▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░                      │
+│                  1:12                            -2:43                                     3:55   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Header pills** — uxplay, tunnel, Discord, MPRIS and web-UI state at a glance.
+- **Banner** — only when something needs you: the tunnel is still starting, `cloudflared` is missing, the tunnel was lost mid-session, or Discord presence is on hold. The hold state has a **Start Discord** button (hotkey `A`).
+- **Hero** — track, artist/album and the big centered progress bar with elapsed / remaining / total.
+- **Cards** — the exact Discord payload (all four presence lines, cover URL, timers, last send, current member-list line) and session internals (uxplay pid, tunnel URL, MPRIS, web UI, cover file, paths).
+- **Logs (L)** — a real log pane: `↑/↓/PgUp/PgDn` and the mouse wheel scroll, `g`/`G` jump to top/follow the tail, clicking or dragging selects text, `Y` copies the visible log, `y` copies the selection, and the level button cycles `All → Info+ → Warn+ → Errors`. `/` filters by text, `F` toggles split/fullscreen, `Clear` empties the view (the `--log` file is untouched). An unread count appears on the Logs button while trouble lines pile up.
+- **Art cache (C)** — a hidden submenu with the local cover file diagnostics, the tunnel state/URL (copyable) and every cached track, its source, age, TTL and whether the entry is still valid.
+- **Web UI (W / X)** — starts the local page and opens it in your browser; `X` stops the server again.
+- **Q** quits cleanly. Everything in the footer and toolbars is mouse-clickable.
 
 Use `--no-tui` for the classic streaming log (piping output, systemd journaling fell back automatically when stdout is not a terminal).
 
@@ -125,7 +145,7 @@ Use `--no-tui` for the classic streaming log (piping output, systemd journaling 
 
 ### Web UI
 
-The page that opens on launch (`http://127.0.0.1:8080`) has a **"Discord presence lines"** panel:
+The page at `http://127.0.0.1:8080` (press **W** in the terminal UI, or launch with `--web-ui`) has a **"Discord presence lines"** panel:
 
 - **First line / Second line / Third line / Fourth line** — what goes on each Discord presence line: Title, Artist, Album, Album artist, Genre, a fixed "Apple Music" text, your own custom text, or nothing.
 - **Member list shows** — which line Discord uses next to your username.
@@ -141,9 +161,11 @@ Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 | `--port N` | legacy port set | AirPlay TCP port (uses N, N+1, N+2) |
 | `--name NAME` | `AirPlayPresence` | AirPlay server name shown on devices |
 | `--ui-port N` | 8080 | Local web UI port |
-| `--no-ui` / `--no-browser` | — | Disable the web UI / auto-open |
+| `--web-ui` | off | Start the local web UI at launch (it stays off until the TUI's W button otherwise) |
+| `--no-ui` / `--no-browser` | — | Disable the web UI entirely / never open a browser tab |
 | `--no-mpris` | — | Disable the D-Bus media player |
 | `--no-tunnel` | — | Disable the Cloudflare tunnel; only optional search sources supply art |
+| `--allow-no-tunnel` | off | Publish Discord presence immediately instead of waiting for the tunnel (skips the startup approval prompt) |
 | `--tunnel-port N` | 8081 | Localhost port for the art-only server exposed through the tunnel |
 | `--itunes-art` | — | Look up cover art on iTunes when no local cover is available |
 | `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when the local file/iTunes have no art |
@@ -153,7 +175,7 @@ Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 | `--debounce S` | 1.5 | Metadata file event debounce; rapid track changes within this window collapse into one update |
 | `--dry-run` | — | Log payloads instead of talking to Discord |
 | `--verbose` | — | Debug logging (includes all uxplay output) |
-| `--no-tui` | TUI on | Plain log output instead of the curses terminal UI (automatic when stdout is not a terminal) |
+| `--no-tui` | TUI on | Plain log output instead of the terminal UI (automatic when stdout is not a terminal) |
 | `--log [FILE]` | `.run/airplay-presence.log` | Also write the full DEBUG-level log to a file: every Discord payload with timers, track updates, cover-art pipeline internals, all uxplay output, and uncaught exceptions (default when the flag is bare) |
 | `--no-uxplay` | — | Attach to an already-running uxplay instead of spawning one |
 
@@ -167,7 +189,7 @@ Description=AirPlayPresence (AirPlay to Discord Rich Presence)
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/AirPlayPresence/run.sh --no-tui
+ExecStart=%h/AirPlayPresence/run.sh --no-tui --web-ui --no-browser
 Restart=on-failure
 RestartSec=5
 
@@ -175,7 +197,7 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-(Adjust the paths if you cloned elsewhere.)
+(Adjust the paths if you cloned elsewhere. `--web-ui --no-browser` keeps the local page listening without a terminal; drop both flags if you do not want the web server at all. A headless run has no way to approve the tunnel wait, so it publishes to Discord immediately.)
 
 ```bash
 systemctl --user daemon-reload
@@ -190,6 +212,8 @@ journalctl --user -u airplaypresence.service -f
 - **No countdown timer in Discord** — progress data only exists for **audio-only (ALAC)** streaming, which is how Apple Music streams by default. Screen-mirroring (AAC) provides none — the presence still shows track info, just without times.
 - **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art` and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.
 - **Presence stops updating** — the Discord desktop app must be running on the same machine; sends are rate-limited to stay within Discord's limits (deferred sends are logged).
+- **Presence never starts, banner says the tunnel is on hold** — that is the startup gate: the TUI waits for the cover-art tunnel to be reachable. Install `cloudflared` and let it finish, press **A** (or the banner button) to start without the tunnel, or launch with `--allow-no-tunnel`. Headless/`--no-tui` runs and `--dry-run` are never gated.
+- **`cloudflared exited` in the banner** — the binary is installed but the quick tunnel could not be established (blocked egress, QUIC/UDP filtered, or an outbound proxy). Press **A** to publish without local cover art, or use `--itunes-art` / `--deezer-art` as the art source.
 
 ## Limitations
 

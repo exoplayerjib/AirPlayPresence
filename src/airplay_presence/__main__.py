@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
 from watchdog.observers import Observer
@@ -18,12 +17,13 @@ from .ringlog import RingBufferHandler
 from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, LocalArtSource
 from .cli import parse_args
 from .config import PresenceConfig
+from .constants import TUNNEL_GATE_REASON
 from .mpris import MPRIS_AVAILABLE, MprisServer
 from .presence import PresenceBridge
 from .state import AppState, ProgressState
 from .tunnel import CloudflareTunnel
 from .uxplay import read_uxplay_output, spawn_uxplay
-from .webui import make_art_server, make_ui_server
+from .webui import WebUIManager, make_art_server
 from .worker import Debouncer, MetaFileHandler, run_worker
 
 log = logging.getLogger("airplay-presence")
@@ -38,9 +38,14 @@ def _setup_logging(args, stdout_is_tty: bool) -> "RingBufferHandler | None":
     ring = None
     if not args.no_tui and stdout_is_tty:
         try:
-            import curses  # noqa: F401  (availability probe only)
+            import textual  # noqa: F401  (availability probe only)
         except ImportError:
             stdout_is_tty = False
+    if not args.verbose:
+        # watchdog logs every inotify event at DEBUG: a firehose in the file
+        # log, and an endless feedback loop if the --log file happens to live
+        # in the watched directory. Keep it at INFO unless --verbose.
+        logging.getLogger("watchdog").setLevel(logging.INFO)
     if not args.no_tui and stdout_is_tty:
         from .ringlog import RingBufferHandler
 
@@ -108,6 +113,16 @@ def main() -> int:
     meta_path = Path(args.meta_file)
     image_path = Path(args.image_file)
     meta_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.log:
+        try:
+            if Path(args.log).expanduser().resolve().parent == meta_path.parent.resolve():
+                log.warning(
+                    "the --log file lives in the watched metadata directory (%s); "
+                    "put it elsewhere to keep the log readable",
+                    meta_path.parent,
+                )
+        except OSError:
+            pass
     config_path = Path(args.config).expanduser() if args.config else Path.home() / ".config" / "airplay-presence" / "config.json"
     if not args.config and not config_path.exists():
         legacy = Path.home() / ".config" / "uxplay-presence" / "config.json"
@@ -123,18 +138,51 @@ def main() -> int:
     progress = ProgressState()
     state = AppState(progress)
     config = PresenceConfig(config_path)
-    bridge = PresenceBridge(args.client_id or "", args.min_interval, args.dry_run)
     jobs: "queue.Queue[str | tuple]" = queue.Queue()
     stop_event = threading.Event()
     failed = threading.Event()
     crashed = threading.Event()
     debouncer = Debouncer(args.debounce, jobs.put)
+
+    # Presence gate: with the TUI in charge, Discord stays untouched until
+    # the cover-art tunnel is ready or the user approves starting without
+    # it. Plain-log/headless runs (and --dry-run) keep the old behaviour —
+    # there is nobody to ask, and a systemd unit must not sit idle forever.
+    tui_planned = ring is not None
+    tunnel_enabled = not args.no_tunnel
+    gate_discord = (
+        tunnel_enabled and tui_planned and not args.dry_run and not args.allow_no_tunnel
+    )
+    bridge = PresenceBridge(
+        args.client_id or "",
+        args.min_interval,
+        args.dry_run,
+        require_activation=gate_discord,
+    )
+
+    def activate_discord(reason: str) -> bool:
+        newly = bridge.activate(reason)
+        if newly:
+            # republish whatever is playing right now with fresh timestamps
+            # ("activate", not "refresh": the worker skips it while idle/paused)
+            jobs.put("activate")
+        return newly
+
     art_server = None
-    tunnel = CloudflareTunnel(args.tunnel_port, enabled=not args.no_tunnel)
-    if not args.no_tunnel:
+    tunnel = CloudflareTunnel(
+        args.tunnel_port,
+        enabled=tunnel_enabled,
+        on_ready=lambda: activate_discord(TUNNEL_GATE_REASON),
+    )
+    if tunnel_enabled:
         art_server = make_art_server(args.tunnel_port, image_path)
         if art_server is not None:
             tunnel.start()
+        else:
+            # no origin to serve: without this the status would say "starting"
+            # forever and the presence gate would wait for a tunnel that can
+            # never come up
+            tunnel.mark_unavailable("art server failed")
     artwork = ArtworkResolver(
         LocalArtSource(tunnel, image_path),
         itunes=args.itunes_art,
@@ -142,16 +190,22 @@ def main() -> int:
     )
     art_worker = ArtWorker(artwork, image_path, jobs.put, stop_event)
 
-    ui_server = None
-    if not args.no_ui:
-        ui_server = make_ui_server(args.ui_port, state, image_path, config, lambda: jobs.put("refresh"))
+    webui = WebUIManager(
+        args.ui_port,
+        state,
+        image_path,
+        config,
+        lambda: jobs.put("refresh"),
+        enabled=not args.no_ui,
+        no_browser=args.no_browser,
+    )
 
     mpris = None
     if not args.no_mpris:
         if not MPRIS_AVAILABLE:
             log.warning("MPRIS disabled (dbus-next is not installed)")
         else:
-            mpris = MprisServer(None if args.no_ui else args.ui_port, image_path, progress)
+            mpris = MprisServer(webui.url_if_running, image_path, progress)
             mpris.start()
 
     proc: subprocess.Popen | None = None
@@ -178,14 +232,16 @@ def main() -> int:
             if art_server is not None:
                 art_server.shutdown()
                 art_server.server_close()
-            if ui_server is not None:
-                ui_server.shutdown()
-                ui_server.server_close()
+            webui.stop()
             return 1
         log.info("uxplay running (pid %d)", proc.pid)
-        if ui_server is not None and not args.no_browser:
-            url = f"http://127.0.0.1:{args.ui_port}"
-            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+
+    # The web UI is off by default: --web-ui opts into starting it at boot.
+    if args.web_ui and not args.no_ui:
+        if webui.start() and not args.no_browser:
+            webui.open_browser()
+    elif args.web_ui and args.no_ui:
+        log.warning("--web-ui ignored: the web UI is disabled (--no-ui)")
 
     bridge.start(failed, stop_event)
     art_worker.start()
@@ -224,70 +280,67 @@ def main() -> int:
             force=True,
         )
 
-    def open_webui() -> None:
-        if ui_server is None:
-            log.warning("web UI disabled (--no-ui)")
+    def dump_recent_log(count: int = 60) -> None:
+        """Mirror the tail of the ring to stderr once the terminal is restored."""
+        if ring is None:
             return
-        url = f"http://127.0.0.1:{args.ui_port}"
-        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        lines = ring.snapshot()[-count:]
+        for line in lines:
+            try:
+                print(line.formatted, file=sys.stderr)
+            except (BrokenPipeError, ValueError):
+                return
 
+    ui_error: list[BaseException] = []
     try:
-        tui_active = False
-        boot_err: list[Exception] = []
-        try_tui = ring is not None and not failed.is_set() and not crashed.is_set()
-        if try_tui:
-            tui_extras = {
-                "uxplay": (proc, uxplay_dead) if proc is not None else None,
-                "bridge": bridge,
-                "mpris": mpris,
-                "webui_url": None if ui_server is None else f"http://127.0.0.1:{args.ui_port}",
-                "config_path": str(config_path),
-                "cover_path": image_path,
-                "tunnel": tunnel,
-                "resolver": artwork,
-                "open_webui": open_webui,
-            }
-            ready = threading.Event()
-
-            def _run_tui() -> None:
-                import curses
-
+        if tui_planned:
+            try:
                 from . import tui
 
-                try:
-                    curses.wrapper(tui.run, state, ring, tui_extras, stop_event, ready)
-                except Exception as exc:
-                    boot_err.append(exc)
-                finally:
-                    stop_event.set()
-
-            tui_thread = threading.Thread(target=_run_tui, name="tui", daemon=True)
-            tui_thread.start()
-            ready.wait(timeout=3.0)
-            tui_active = ready.is_set()
-        if not tui_active:
-            # No TUI this run (bridge failed pre-boot, boot timeout, or crash):
-            # the ring buffer would swallow everything — re-install stderr.
-            if ring is not None:
-                fallback_logging()
-                if not try_tui:
-                    # Stopping events were set before any TUI attempt (e.g. a
-                    # rejected Discord client ID) and the diagnosis has been
-                    # piling up in the ring buffer — surface it on stderr.
-                    for line in ring.snapshot():
-                        print(line.formatted, file=sys.stderr)
-                elif boot_err:
-                    log.error("terminal UI crashed: %s", boot_err[-1], exc_info=boot_err[-1])
-                else:
-                    log.warning("TUI could not start; falling back to plain log")
-        while not stop_event.is_set():
-            time.sleep(0.5)
-            check_uxplay_alive()
-        if boot_err:
-            # TUI crashed mid-run (after a successful boot): the wrapper has
-            # already restored the terminal; mirror the error to stderr.
+                ctx = tui.UiContext(
+                    state=state,
+                    ring=ring,
+                    bridge=bridge,
+                    tunnel=tunnel,
+                    artwork=artwork,
+                    webui=webui,
+                    mpris=mpris,
+                    uxplay=(proc, uxplay_dead) if proc is not None else None,
+                    config_path=config_path,
+                    cover_path=image_path,
+                    stop_event=stop_event,
+                    activate_discord=activate_discord,
+                    on_tick=check_uxplay_alive,
+                    dry_run=args.dry_run,
+                    verbose=args.verbose,
+                )
+                app = tui.AirPlayPresenceApp(ctx)
+                app.run()
+                if app.fatal_error is not None:
+                    # an event handler/timer blew up: Textual exited the app
+                    raise app.fatal_error
+            except Exception as exc:  # boot failure or mid-run crash
+                ui_error.append(exc)
+        if tui_planned and ui_error:
+            # Terminal UI never came up (or died): keep the process alive with
+            # the plain supervision loop, exactly like --no-tui.
             fallback_logging()
-            log.error("terminal UI crashed: %s", boot_err[-1], exc_info=boot_err[-1])
+            log.error("terminal UI failed: %s", ui_error[-1], exc_info=ui_error[-1])
+        if not tui_planned or ui_error:
+            if gate_discord and not bridge.activated:
+                log.warning(
+                    "no terminal UI available to approve the tunnel wait; "
+                    "starting Discord presence without it"
+                )
+                activate_discord("no approval UI")
+            while not stop_event.is_set():
+                time.sleep(0.5)
+                check_uxplay_alive()
+        elif failed.is_set() or crashed.is_set():
+            # The TUI exited because something went wrong: leave the
+            # diagnosis on the terminal it just restored.
+            fallback_logging()
+            dump_recent_log()
     finally:
         debouncer.cancel()
         observer.stop()
@@ -301,9 +354,7 @@ def main() -> int:
         if art_server is not None:
             art_server.shutdown()
             art_server.server_close()
-        if ui_server is not None:
-            ui_server.shutdown()
-            ui_server.server_close()
+        webui.stop()
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -311,7 +362,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-    return 1 if (failed.is_set() or crashed.is_set() or boot_err) else 0
+    return 1 if (failed.is_set() or crashed.is_set() or ui_error) else 0
 
 
 if __name__ == "__main__":

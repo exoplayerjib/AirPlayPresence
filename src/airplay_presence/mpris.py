@@ -22,6 +22,12 @@ from .utils import clip
 
 log = logging.getLogger("airplay-presence")
 
+
+def null_ui_url(port) -> "str | None":
+    """Backwards-compatible adapter: a fixed port is always treated as live."""
+    return f"http://127.0.0.1:{port}" if isinstance(port, int) else None
+
+
 class _MprisRoot(ServiceInterface):
     def __init__(self, server: "MprisServer") -> None:
         super().__init__("org.mpris.MediaPlayer2")
@@ -169,8 +175,11 @@ class _MprisPlayer(ServiceInterface):
 
 
 class MprisServer:
-    def __init__(self, ui_port: int | None, image_path: Path, progress: ProgressState) -> None:
-        self._ui_port = ui_port
+    def __init__(self, ui_url, image_path: Path, progress: ProgressState) -> None:
+        # ui_url is a callable returning the local web UI base URL only while
+        # that server is actually running (it is started on demand), or None.
+        # A stale http://.../art link in a media widget would just 404.
+        self._ui_url = ui_url if callable(ui_url) else (lambda: null_ui_url(ui_url))
         self._image_path = image_path
         self._progress = progress
         self._meta: dict | None = None
@@ -243,8 +252,12 @@ class MprisServer:
     def _art_url(self) -> str | None:
         if self._image:
             return self._image
-        if self._ui_port is not None:
-            return f"http://127.0.0.1:{self._ui_port}/art"
+        try:
+            base = self._ui_url()
+        except Exception:
+            base = None
+        if base:
+            return f"{base.rstrip('/')}/art"
         return "file://" + str(self._image_path.resolve())
 
     def metadata(self) -> dict:

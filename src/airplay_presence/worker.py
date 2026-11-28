@@ -158,7 +158,10 @@ def run_worker(
             meta.get("album", "?"),
             f" | {progress_snap[0]:.0f}s of {progress_snap[1]:.0f}s" if progress_snap else "",
         )
-        bridge.update(payload, throttle=throttle, force=force)
+        if bridge.activated:
+            bridge.update(payload, throttle=throttle, force=force)
+        else:
+            log.debug("discord: presence gated (waiting for tunnel/approval), payload staged")
         last_payload = payload
         state.set_payload(payload)
 
@@ -204,7 +207,8 @@ def run_worker(
         if value:
             payload["large_text"] = value
         log.info("cover art attached: %s", url)
-        bridge.update(payload, throttle=RESUME_THROTTLE, force=True)
+        if bridge.activated:
+            bridge.update(payload, throttle=RESUME_THROTTLE, force=True)
         last_payload = payload
         state.set_payload(payload)
 
@@ -234,6 +238,14 @@ def run_worker(
             _, key, url = job
             apply_art(key, url)
             return
+        if job == "activate":
+            # the presence gate just opened: only publish when audio is live,
+            # otherwise a paused/idle track would flash into Discord for the
+            # fraction of a second before the pause watchdog clears it
+            if progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True) is None:
+                log.debug("discord: gate opened while idle/paused, not publishing")
+                return
+            job = "refresh"
         if job == "clear":
             log.info("metadata file gone or empty, clearing presence")
             clear_presence(paused=False)
@@ -325,6 +337,7 @@ def run_worker(
                 ))
         elif (
             last_payload is not None
+            and bridge.activated
             and bridge.idle_for() >= bridge.min_interval
             and time.monotonic() - debouncer.last_schedule >= HEARTBEAT_QUIET
         ):

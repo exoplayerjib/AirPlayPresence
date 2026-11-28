@@ -20,7 +20,13 @@ from .utils import clean_value, clip
 log = logging.getLogger("airplay-presence")
 
 class PresenceBridge:
-    def __init__(self, client_id: str, min_interval: float, dry_run: bool):
+    def __init__(
+        self,
+        client_id: str,
+        min_interval: float,
+        dry_run: bool,
+        require_activation: bool = False,
+    ):
         self.client_id = client_id
         self.min_interval = min_interval
         self.dry_run = dry_run
@@ -32,6 +38,15 @@ class PresenceBridge:
         self._thread: threading.Thread | None = None
         self._failed = threading.Event()
         self._stop_event = threading.Event()
+        # presence gate: when required, nothing is sent to Discord until
+        # activate() is called (tunnel ready, or the user approved starting
+        # without the tunnel). No IPC connection is even attempted before.
+        self.gate_required = require_activation
+        self._activation = threading.Event()
+        if not require_activation:
+            self._activation.set()
+        self._activation_reason: str | None = None
+        self._status = "waiting for tunnel" if require_activation else "idle"
 
     def start(self, failed: threading.Event, stop_event: threading.Event) -> None:
         self._failed = failed
@@ -44,15 +59,47 @@ class PresenceBridge:
         return self.dry_run or self._rpc is not None
 
     @property
+    def activated(self) -> bool:
+        return self._activation.is_set()
+
+    @property
+    def activation_reason(self) -> str | None:
+        return self._activation_reason
+
+    @property
+    def status(self) -> str:
+        """One-word state for the UI: waiting/connecting/connected/..."""
+        if self.dry_run:
+            return "dry-run"
+        if not self.activated:
+            return "waiting for tunnel"
+        if self._status == "waiting for tunnel":
+            return "connecting"
+        return self._status
+
+    def activate(self, reason: str = "") -> bool:
+        """Open the presence gate. Idempotent; returns True only the first time."""
+        if not self.gate_required or self._activation.is_set():
+            return False
+        self._activation_reason = reason or "approved"
+        log.info("discord presence gate opened: %s", self._activation_reason)
+        self._activation.set()
+        return True
+
+    @property
     def last_send_age(self) -> "float | None":
         if self._last_send <= 0.0:
             return None
         return time.monotonic() - self._last_send
 
     def update(self, payload: dict, throttle: float | None = None, force: bool = False) -> None:
+        if not self._activation.is_set():
+            return  # gated: never queue work for a Discord IPC we have not opened
         self._queue.put(("update", payload, throttle, force))
 
     def clear(self) -> None:
+        if not self._activation.is_set():
+            return
         self._queue.put(("clear", None, RESUME_THROTTLE, False))
 
     def close(self) -> None:
@@ -61,6 +108,14 @@ class PresenceBridge:
             self._thread.join(timeout=5)
 
     def _run(self) -> None:
+        if not self._activation.is_set():
+            log.info(
+                "Discord presence on hold until the cover-art tunnel is ready "
+                "(approve starting without it to skip the wait)"
+            )
+            while not self._activation.is_set():
+                if self._stop_event.wait(0.25):
+                    return
         if not self._connect():
             self._failed.set()
             self._stop_event.set()
@@ -77,14 +132,17 @@ class PresenceBridge:
 
     def _connect(self) -> bool:
         if self.dry_run:
+            self._status = "dry-run"
             log.info("dry run: skipping Discord connection")
             return True
+        self._status = "connecting"
         backoff = 5.0
         while not self._stop_event.is_set():
             try:
                 rpc = Presence(self.client_id)
                 rpc.connect()
             except InvalidID:
+                self._status = "rejected client ID"
                 log.error(
                     "Discord rejected client ID %r; create an application at "
                     "https://discord.com/developers/applications and use its Application ID",
@@ -99,6 +157,7 @@ class PresenceBridge:
                 continue
             self._rpc = rpc
             self._last_send = 0.0
+            self._status = "connected"
             log.info("connected to Discord IPC")
             return True
         return False
@@ -215,6 +274,7 @@ class PresenceBridge:
 
     def _reconnect(self) -> None:
         self._disconnect()
+        self._status = "reconnecting"
         self._last_identity = None
         self._cleared = True
         backoff = 2.0
@@ -229,6 +289,7 @@ class PresenceBridge:
                 backoff = min(backoff * 2, 60)
                 continue
             self._rpc = rpc
+            self._status = "connected"
             log.info("reconnected to Discord IPC")
             return
 

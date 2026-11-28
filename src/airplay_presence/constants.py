@@ -53,3 +53,8 @@ DEFAULT_CONFIG = {
 }
 ROTATION_MIN_INTERVAL = 10
 ROTATION_MAX_INTERVAL = 600
+RING_CAPACITY = 2000
+TUI_TICK = 0.25
+TUI_COMPACT_WIDTH = 100
+LOG_LEVEL_OPTIONS = ("all", "info", "warning", "error", "debug")
+TUNNEL_GATE_REASON = "cover-art tunnel is ready"
