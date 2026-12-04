@@ -11,7 +11,7 @@ from pypresence.exceptions import (
 )
 
 from .constants import (
-    APPLE_MUSIC, APPLE_MUSIC_TEXT, CUSTOM_PREFIX, IDENTITY_KEYS,
+    ACTIVITY_TYPE_MAP, APPLE_MUSIC, APPLE_MUSIC_TEXT, CUSTOM_PREFIX, IDENTITY_KEYS,
     RESUME_THROTTLE, SLOTS, STATUS_DISPLAY_MAP,
 )
 from .utils import clean_value, clip
@@ -40,13 +40,37 @@ class PresenceBridge:
         self._stop_event = threading.Event()
         # presence gate: when required, nothing is sent to Discord until
         # activate() is called (tunnel ready, or the user approved starting
-        # without the tunnel). No IPC connection is even attempted before.
+        # without the tunnel). No IPC connection is even attempted before —
+        # unless the custom presence is enabled, in which case allow_ipc()
+        # opens the connection early and the fallback activity is published
+        # while music stays staged.
         self.gate_required = require_activation
         self._activation = threading.Event()
         if not require_activation:
             self._activation.set()
+        self._ipc_open = threading.Event()
+        if not require_activation:
+            self._ipc_open.set()
         self._activation_reason: str | None = None
         self._status = "waiting for tunnel" if require_activation else "idle"
+
+    @property
+    def ipc_open(self) -> bool:
+        """True once the Discord IPC connection is allowed (music or custom)."""
+        return self._ipc_open.is_set()
+
+    def allow_ipc(self, reason: str = "") -> bool:
+        """Open the IPC gate without approving music presence.
+
+        Used by the custom fallback presence: Discord connects and shows the
+        configured activity while real tracks keep waiting for activate().
+        Returns True only the first time.
+        """
+        if self._ipc_open.is_set():
+            return False
+        log.info("discord presence available: %s", reason or "custom presence enabled")
+        self._ipc_open.set()
+        return True
 
     def start(self, failed: threading.Event, stop_event: threading.Event) -> None:
         self._failed = failed
@@ -71,20 +95,22 @@ class PresenceBridge:
         """One-word state for the UI: waiting/connecting/connected/..."""
         if self.dry_run:
             return "dry-run"
-        if not self.activated:
+        if not self._ipc_open.is_set():
             return "waiting for tunnel"
         if self._status == "waiting for tunnel":
             return "connecting"
         return self._status
 
     def activate(self, reason: str = "") -> bool:
-        """Open the presence gate. Idempotent; returns True only the first time."""
-        if not self.gate_required or self._activation.is_set():
-            return False
-        self._activation_reason = reason or "approved"
-        log.info("discord presence gate opened: %s", self._activation_reason)
-        self._activation.set()
-        return True
+        """Open the music gate. Idempotent; returns True only the first time."""
+        newly = False
+        if self.gate_required and not self._activation.is_set():
+            self._activation_reason = reason or "approved"
+            log.info("discord presence gate opened: %s", self._activation_reason)
+            self._activation.set()
+            newly = True
+        self._ipc_open.set()
+        return newly
 
     @property
     def last_send_age(self) -> "float | None":
@@ -93,12 +119,12 @@ class PresenceBridge:
         return time.monotonic() - self._last_send
 
     def update(self, payload: dict, throttle: float | None = None, force: bool = False) -> None:
-        if not self._activation.is_set():
+        if not self._ipc_open.is_set():
             return  # gated: never queue work for a Discord IPC we have not opened
         self._queue.put(("update", payload, throttle, force))
 
     def clear(self) -> None:
-        if not self._activation.is_set():
+        if not self._ipc_open.is_set():
             return
         self._queue.put(("clear", None, RESUME_THROTTLE, False))
 
@@ -108,12 +134,12 @@ class PresenceBridge:
             self._thread.join(timeout=5)
 
     def _run(self) -> None:
-        if not self._activation.is_set():
+        if not self._ipc_open.is_set():
             log.info(
                 "Discord presence on hold until the cover-art tunnel is ready "
-                "(approve starting without it to skip the wait)"
+                "(enable the custom presence or approve starting without it)"
             )
-            while not self._activation.is_set():
+            while not self._ipc_open.is_set():
                 if self._stop_event.wait(0.25):
                     return
         if not self._connect():
@@ -342,4 +368,35 @@ def build_payload(
         payload["start"] = now - int(position)
         if duration > position:
             payload["end"] = now + int(duration - position)
+    return payload
+
+
+def build_idle_payload(idle: dict, image: str | None, idle_since: float | None) -> dict:
+    """Build the custom presence shown while idle, paused, or pre-tunnel.
+
+    `image` is already resolved to the value Discord should receive (a URL,
+    a Discord asset key, or the tunnel's local /idle-art link) — None omits
+    the whole assets block so Discord never renders a grey "?" tile.
+    """
+    payload = {
+        "activity_type": ACTIVITY_TYPE_MAP.get(
+            str(idle.get("activity_type") or ""), ACTIVITY_TYPE_MAP["listening"]
+        )
+    }
+    for slot in ("name", "details", "state"):
+        value = clip(clean_value(str(idle.get(slot) or "")))
+        if value:
+            payload[slot] = value
+    if image:
+        payload["large_image"] = image
+        value = clip(clean_value(str(idle.get("large_text") or "")))
+        if value:
+            payload["large_text"] = value
+    display = idle.get("status_display")
+    if display not in payload:
+        # NAME needs a name line; fall back to whichever line actually exists
+        display = next((slot for slot in ("name", "details", "state") if slot in payload), "name")
+    payload["status_display_type"] = STATUS_DISPLAY_MAP[display]
+    if idle.get("show_timer") and idle_since is not None:
+        payload["start"] = int(idle_since)
     return payload

@@ -7,12 +7,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .artwork import valid_art_bytes
+from .artwork import (
+    idle_image_target, local_idle_image_ok, read_idle_image, valid_art_bytes,
+)
 from .config import (
     ROTATION_MAX_INTERVAL, ROTATION_MIN_INTERVAL, STATUS_DISPLAY_OPTIONS, SLOTS, valid_source,
-    PresenceConfig,
+    IdlePresenceConfig, PresenceConfig,
 )
-from .constants import ART_SERVER_MAX_CONCURRENT
+from .constants import ART_SERVER_MAX_CONCURRENT, IDLE_ART_ROUTE
 from .state import AppState
 
 
@@ -54,6 +56,14 @@ h1{font-size:1.3rem;margin:18px 0 4px;overflow-wrap:anywhere}
 #rot-list .grip{color:#6b7280;cursor:grab}
 #rot-list .live{margin-left:auto;color:#23a55a;font-size:.75rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 .rotate-box .row{padding:8px 0 0}
+.line-row{display:flex;flex-direction:column;gap:4px;padding:6px 16px}
+.line-row input{width:100%}
+.settings .actions{display:flex;gap:8px;padding:8px 16px 12px}
+.settings .actions button{background:#5865f2;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:.85rem;cursor:pointer}
+.settings .actions button.secondary{background:#262b36;color:#e8eaf0;border:1px solid #33384a}
+#idle-status{color:#6b7280;font-size:.8rem}
+.idle-path{color:#6b7280;font-size:.75rem;overflow-wrap:anywhere}
+#idle-preview{display:none;width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid #33384a;background:#20242e}
 </style>
 </head>
 <body>
@@ -88,6 +98,24 @@ h1{font-size:1.3rem;margin:18px 0 4px;overflow-wrap:anywhere}
         <option value="300">5 min</option>
       </select>
     </div>
+  </div>
+</details>
+<details class="settings" id="idle-settings">
+  <summary>Custom presence (idle / paused / waiting for tunnel)</summary>
+  <div class="row"><span>Show instead of clearing Discord</span><input type="checkbox" id="idle-enabled"></div>
+  <div class="row"><span>Activity type</span><select id="idle-type"></select></div>
+  <div class="line-row"><span>Line 1 (bold)</span><input type="text" id="idle-name" maxlength="128"></div>
+  <div class="line-row"><span>Line 2</span><input type="text" id="idle-details" maxlength="128"></div>
+  <div class="line-row"><span>Line 3</span><input type="text" id="idle-state" maxlength="128"></div>
+  <div class="line-row"><span>Line 4 (image hover text)</span><input type="text" id="idle-large_text" maxlength="128"></div>
+  <div class="line-row"><span>Image (https URL, Discord asset key, or local path)</span><input type="text" id="idle-image" maxlength="512"></div>
+  <div class="row"><img id="idle-preview" alt=""><span id="idle-status"></span></div>
+  <div class="row"><span>Member list shows</span><select id="idle-status_display"></select></div>
+  <div class="row"><span>Elapsed timer</span><input type="checkbox" id="idle-timer"></div>
+  <div class="row"><span id="idle-path" class="idle-path"></span></div>
+  <div class="actions">
+    <button id="idle-save">Save</button>
+    <button id="idle-reload" class="secondary">Reload from file</button>
   </div>
 </details>
 <script>
@@ -266,6 +294,92 @@ async function tick() {
 }
 setInterval(tick, 1000);
 tick();
+
+// ---- custom presence (idle / paused / pre-tunnel) ----
+const IDLE_TYPES = [["listening","Listening"],["playing","Playing"],["watching","Watching"],["competing","Competing"]];
+const IDLE_DISPLAYS = [["name","First line"],["details","Second line"],["state","Third line"]];
+const IDLE_INPUTS = ["name","details","state","large_text","image"];
+let idleData = null;
+for (const [value, label] of IDLE_TYPES) {
+  const o = document.createElement("option");
+  o.value = value; o.textContent = label;
+  el("idle-type").appendChild(o);
+}
+for (const [value, label] of IDLE_DISPLAYS) {
+  const o = document.createElement("option");
+  o.value = value; o.textContent = label;
+  el("idle-status_display").appendChild(o);
+}
+function idleCfgFromUi() {
+  return {
+    enabled: el("idle-enabled").checked,
+    activity_type: el("idle-type").value,
+    name: el("idle-name").value,
+    details: el("idle-details").value,
+    state: el("idle-state").value,
+    large_text: el("idle-large_text").value,
+    image: el("idle-image").value,
+    status_display: el("idle-status_display").value,
+    show_timer: el("idle-timer").checked,
+  };
+}
+function idlePreview(data) {
+  const c = (data && data.config) || {};
+  const img = el("idle-preview");
+  const status = el("idle-status");
+  const value = (c.image || "").trim();
+  if (!value) { img.style.display = "none"; status.textContent = "no image"; return; }
+  if (data.image_kind === "url") {
+    img.src = value; img.style.display = "block"; status.textContent = "image URL";
+  } else if (data.image_kind === "asset") {
+    img.style.display = "none"; status.textContent = "Discord asset key";
+  } else if (data.image_kind === "local") {
+    if (data.image_valid) {
+      img.src = "/idle-art?t=" + Date.now(); img.style.display = "block";
+      status.textContent = data.tunnel_ready
+        ? "local file, served via the tunnel"
+        : "local file — appears once the tunnel is ready";
+    } else {
+      img.style.display = "none";
+      status.textContent = "local file missing or not a png/jpg/gif/webp";
+    }
+  } else {
+    img.style.display = "none"; status.textContent = "";
+  }
+}
+function idleFill(data) {
+  idleData = data;
+  const c = (data && data.config) || {};
+  el("idle-enabled").checked = !!c.enabled;
+  el("idle-type").value = c.activity_type || "listening";
+  for (const key of IDLE_INPUTS) el("idle-" + key).value = c[key] || "";
+  el("idle-status_display").value = c.status_display || "name";
+  el("idle-timer").checked = !!c.show_timer;
+  el("idle-path").textContent = data && data.path ? "File: " + data.path : "";
+  idlePreview(data);
+}
+async function idleLoad() {
+  try {
+    const r = await fetch("/idle-config");
+    if (r.ok) idleFill(await r.json());
+  } catch (e) {}
+}
+async function idleSave() {
+  try {
+    const r = await fetch("/idle-config", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(idleCfgFromUi()),
+    });
+    if (!r.ok) { el("idle-status").textContent = "save failed"; return; }
+    idleFill(await r.json());
+    el("idle-status").textContent = "saved";
+    setTimeout(() => idlePreview(idleData), 1500);
+  } catch (e) { el("idle-status").textContent = "save failed"; }
+}
+el("idle-save").addEventListener("click", idleSave);
+el("idle-reload").addEventListener("click", idleLoad);
+idleLoad();
 </script>
 </body>
 </html>
@@ -288,6 +402,9 @@ class WebUIManager:
         on_config_change,
         enabled: bool = True,
         no_browser: bool = False,
+        idle_config: "IdlePresenceConfig | None" = None,
+        on_idle_change=None,
+        tunnel=None,
     ) -> None:
         self.port = port
         self.enabled = enabled
@@ -297,6 +414,9 @@ class WebUIManager:
         self._image_path = image_path
         self._config = config
         self._on_config_change = on_config_change
+        self._idle_config = idle_config
+        self._on_idle_change = on_idle_change
+        self._tunnel = tunnel
         self._server: ThreadingHTTPServer | None = None
         self._lock = threading.Lock()
         self._error: str | None = None
@@ -343,6 +463,9 @@ class WebUIManager:
                 self._config,
                 self._on_config_change,
                 errors=errors,
+                idle_config=self._idle_config,
+                on_idle_change=self._on_idle_change,
+                tunnel=self._tunnel,
             )
             if server is None:
                 self._error = errors[-1] if errors else f"cannot bind port {self.port}"
@@ -407,6 +530,9 @@ def make_ui_server(
     config: PresenceConfig,
     on_config_change,
     errors: "list[str] | None" = None,
+    idle_config: "IdlePresenceConfig | None" = None,
+    on_idle_change=None,
+    tunnel=None,
 ) -> ThreadingHTTPServer | None:
     def art_stamp() -> str:
         """Fingerprint of the -ca cover file (size+mtime_ns, "" while absent)
@@ -416,6 +542,26 @@ def make_ui_server(
         except OSError:
             return ""
         return f"{st.st_size}-{st.st_mtime_ns}"
+
+    def idle_snapshot() -> dict:
+        if idle_config is None:
+            return {
+                "config": {},
+                "path": "",
+                "image_kind": "none",
+                "image_valid": False,
+                "tunnel_ready": False,
+            }
+        idle_config.reload_if_changed()
+        values = idle_config.get()
+        kind, path = idle_image_target(values.get("image"), idle_config.path.parent)
+        return {
+            "config": values,
+            "path": str(idle_config.path),
+            "image_kind": kind,
+            "image_valid": bool(path is not None and local_idle_image_ok(path)),
+            "tunnel_ready": bool(tunnel is not None and tunnel.ready),
+        }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -452,11 +598,25 @@ def make_ui_server(
                     self.send_error(404)
                     return
                 self._send(200, "image/jpeg", data)
+            elif route == "/idle-config":
+                body = json.dumps(idle_snapshot()).encode()
+                self._send(200, "application/json", body)
+            elif route == "/idle-art":
+                image = None
+                if idle_config is not None:
+                    image = read_idle_image(
+                        idle_config.get().get("image"), idle_config.path.parent
+                    )
+                if image is None:
+                    self.send_error(404)
+                    return
+                self._send(200, image[1], image[0])
             else:
                 self.send_error(404)
 
         def do_POST(self) -> None:
-            if self.path != "/config":
+            route = self.path.split("?", 1)[0]
+            if route not in ("/config", "/idle-config"):
                 self.send_error(404)
                 return
             try:
@@ -467,6 +627,21 @@ def make_ui_server(
                 return
             if not isinstance(data, dict):
                 self._send(400, "application/json", b'{"error": "invalid body"}')
+                return
+            if route == "/idle-config":
+                if idle_config is None:
+                    self.send_error(404)
+                    return
+                try:
+                    idle_config.set(data)
+                except ValueError:
+                    self._send(400, "application/json", b'{"error": "invalid fields"}')
+                    return
+                if on_idle_change is not None:
+                    on_idle_change()
+                self._send(
+                    200, "application/json", json.dumps(idle_snapshot()).encode()
+                )
                 return
             mapping: dict[str, str] = {}
             for slot in SLOTS:
@@ -521,8 +696,12 @@ def make_ui_server(
     return server
 
 
-def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
-    """Tunnel-facing server: GET /art only, bound to localhost.
+def make_art_server(
+    port: int,
+    image_path: Path,
+    idle_config: "IdlePresenceConfig | None" = None,
+) -> ThreadingHTTPServer | None:
+    """Tunnel-facing server: GET /art and /idle-art, bound to localhost.
 
     cloudflared forwards public requests here, so this must never share the
     web UI's port — /config writes and /state stay unreachable from outside.
@@ -539,14 +718,34 @@ def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
         def log_message(self, format: str, *args) -> None:
             log.debug("art server: " + format, *args)
 
+        def _serve(self, data: bytes, mime: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
-            if self.path.split("?", 1)[0] != "/art":
+            route = self.path.split("?", 1)[0]
+            if route not in ("/art", IDLE_ART_ROUTE):
                 self.send_error(404)
                 return
             if not slots.acquire(blocking=False):
                 self.send_error(503)
                 return
             try:
+                if route == IDLE_ART_ROUTE:
+                    image = None
+                    if idle_config is not None:
+                        image = read_idle_image(
+                            idle_config.get().get("image"), idle_config.path.parent
+                        )
+                    if image is None:
+                        self.send_error(404)
+                        return
+                    self._serve(image[0], image[1])
+                    return
                 try:
                     data = image_path.read_bytes()
                 except OSError:
@@ -554,12 +753,7 @@ def make_art_server(port: int, image_path: Path) -> ThreadingHTTPServer | None:
                 if not valid_art_bytes(data):
                     self.send_error(404)
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "image/jpeg")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
+                self._serve(data, "image/jpeg")
             finally:
                 slots.release()
 

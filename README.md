@@ -11,6 +11,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **Self-contained AirPlay server** — spawns `uxplay` itself as a headless, audio-only receiver (no mirroring window); just pick it from the AirPlay menu on your device.
 - **Discord Rich Presence** — "Listening to Apple Music" with cover art and a live elapsed / remaining timer.
 - **Editable presence lines** — choose what goes on each of the four Discord lines (title / artist / album / album artist / genre / fixed text) and what the member-list badge shows, right from the web UI. Saved across restarts.
+- **Custom presence when idle** — your own activity (four text lines, image, activity type, optional timer) shown while nothing is playing, while playback is paused, and while a track waits for the cover-art tunnel. Edit it in `~/.config/airplay-presence/idle-presence.conf`, the TUI (`I`) or the web UI; it is off until you enable it.
 - **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes and Deezer lookups cover tracks with no usable local file.
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
@@ -107,9 +108,9 @@ On your phone:
 1. Open **Apple Music** (or any audio app) and start playing.
 2. Tap the **AirPlay** icon → select your AirPlayPresence server (default name `AirPlayPresence`, change with `--name`).
 
-Discord updates within a couple of seconds — cover art, track, artist, album, and a live countdown. Pause or disconnect and the presence clears; resume and it comes back with the right timer.
+Discord updates within a couple of seconds — cover art, track, artist, album, and a live countdown. Pause or disconnect and the presence clears (or your custom idle presence appears, if you enabled it); resume and it comes back with the right timer.
 
-The terminal UI asks one question first: Discord presence stays **on hold** until the cover-art tunnel is reachable, so the first thing your friends see is never a broken cover. If the tunnel cannot come up (no `cloudflared`, blocked network), press **A** to start without it, or launch with `--allow-no-tunnel`.
+The terminal UI asks one question first: Discord presence stays **on hold** until the cover-art tunnel is reachable, so the first thing your friends see is never a broken cover. If the tunnel cannot come up (no `cloudflared`, blocked network), press **A** to start without it, or launch with `--allow-no-tunnel`. With the custom presence enabled, that activity fills Discord during the wait while real tracks stay staged.
 
 The web page is not opened automatically any more: press **W** in the terminal UI to start the server and open it, or pass `--web-ui` if you want it at launch (`--no-browser` to skip the browser tab).
 
@@ -136,6 +137,7 @@ In a terminal the app opens a Textual dashboard instead of the plain log. It ref
 - **Cards** — the exact Discord payload (all four presence lines, cover URL, timers, last send, current member-list line) and session internals (uxplay pid, tunnel URL, MPRIS, web UI, cover file, paths).
 - **Logs (L)** — a real log pane: `↑/↓/PgUp/PgDn` and the mouse wheel scroll, `g`/`G` jump to top/follow the tail, clicking or dragging selects text, `Y` copies the visible log, `y` copies the selection, and the level button cycles `All → Info+ → Warn+ → Errors`. `/` filters by text, `F` toggles split/fullscreen, `Clear` empties the view (the `--log` file is untouched). An unread count appears on the Logs button while trouble lines pile up.
 - **Art cache (C)** — a hidden submenu with the local cover file diagnostics, the tunnel state/URL (copyable) and every cached track, its source, age, TTL and whether the entry is still valid.
+- **Custom presence (I)** — edit the idle/paused/pre-tunnel activity: enable it, pick the activity type, fill the four lines, set an image (URL, Discord asset key, or local file), choose the member-list line and the optional elapsed timer. `Ctrl+S` saves, `Reload` re-reads the file from disk, and the same settings are in the web UI.
 - **Web UI (W / X)** — starts the local page and opens it in your browser; `X` stops the server again.
 - **Q** quits cleanly. Everything in the footer and toolbars is mouse-clickable.
 
@@ -152,6 +154,19 @@ The page at `http://127.0.0.1:8080` (press **W** in the terminal UI, or launch w
 - **Rotate member-list line** — cycle that line through the presets while you listen: drag the lines into the rotation order, untick any line to leave it out, pick the interval, and a green "showing" badge marks the line Discord is displaying right now. Turn the rotation off to pin the line with the selector above.
 
 Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
+
+### Custom presence (idle / paused / pre-tunnel)
+
+`~/.config/airplay-presence/idle-presence.conf` is a commented `key = value` file, created on first run and reloaded whenever you save it. The same settings are behind **I** in the terminal UI and in the web UI's *Custom presence* panel.
+
+- `enabled` — show this activity instead of clearing Discord while stopped, paused, or waiting for the tunnel. Off by default. While it is on, Discord connects at startup even before the cover-art tunnel is ready (real tracks still wait for the tunnel or **A**).
+- `activity_type` — `listening`, `playing`, `watching` or `competing`.
+- `name` / `details` / `state` / `large_text` — the four lines (2–128 characters each; blank lines are omitted).
+- `image` — a public `https://` URL, a Discord Developer Portal asset key (both work immediately), or a local png/jpg/gif/webp path. Local files ride the cover-art tunnel's `/idle-art` route and appear once the tunnel is ready.
+- `status_display` — `name`, `details` or `state`: which line the member list shows.
+- `show_timer` — keep an elapsed timer running while the custom presence is shown.
+
+Use `--idle-config PATH` to keep the file somewhere else.
 
 ### Command-line options
 
@@ -171,6 +186,7 @@ Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 | `--deezer-art` | — | Also look up cover art on Deezer (keyless, no account) when the local file/iTunes have no art |
 | `--meta-file` / `--image-file` | `/tmp/uxplay/…` | uxplay output file paths |
 | `--config PATH` | `~/.config/airplay-presence/config.json` | Presence-lines config |
+| `--idle-config PATH` | `idle-presence.conf` next to the config | Custom presence file shown when idle/paused/pre-tunnel |
 | `--min-interval S` | 5 | Minimum seconds between Discord updates; the presence is also re-sent at this cadence even when unchanged |
 | `--debounce S` | 1.5 | Metadata file event debounce; rapid track changes within this window collapse into one update |
 | `--dry-run` | — | Log payloads instead of talking to Discord |

@@ -16,8 +16,8 @@ from watchdog.observers import Observer
 from .ringlog import RingBufferHandler
 from .artwork import ArtWorker, ArtworkResolver, DeezerLookup, LocalArtSource
 from .cli import parse_args
-from .config import PresenceConfig
-from .constants import TUNNEL_GATE_REASON
+from .config import IdlePresenceConfig, PresenceConfig
+from .constants import IDLE_CONFIG_FILENAME, TUNNEL_GATE_REASON
 from .mpris import MPRIS_AVAILABLE, MprisServer
 from .presence import PresenceBridge
 from .state import AppState, ProgressState
@@ -138,6 +138,12 @@ def main() -> int:
     progress = ProgressState()
     state = AppState(progress)
     config = PresenceConfig(config_path)
+    idle_config_path = (
+        Path(args.idle_config).expanduser()
+        if args.idle_config
+        else config_path.parent / IDLE_CONFIG_FILENAME
+    )
+    idle_config = IdlePresenceConfig(idle_config_path)
     jobs: "queue.Queue[str | tuple]" = queue.Queue()
     stop_event = threading.Event()
     failed = threading.Event()
@@ -159,6 +165,10 @@ def main() -> int:
         args.dry_run,
         require_activation=gate_discord,
     )
+    if idle_config.get().get("enabled"):
+        # the custom presence is Discord's first activity: connect now even
+        # though real tracks stay staged until the tunnel is ready/approved
+        bridge.allow_ipc("custom presence enabled")
 
     def activate_discord(reason: str) -> bool:
         newly = bridge.activate(reason)
@@ -175,7 +185,7 @@ def main() -> int:
         on_ready=lambda: activate_discord(TUNNEL_GATE_REASON),
     )
     if tunnel_enabled:
-        art_server = make_art_server(args.tunnel_port, image_path)
+        art_server = make_art_server(args.tunnel_port, image_path, idle_config)
         if art_server is not None:
             tunnel.start()
         else:
@@ -198,6 +208,9 @@ def main() -> int:
         lambda: jobs.put("refresh"),
         enabled=not args.no_ui,
         no_browser=args.no_browser,
+        idle_config=idle_config,
+        on_idle_change=lambda: jobs.put("idle-refresh"),
+        tunnel=tunnel,
     )
 
     mpris = None
@@ -247,7 +260,10 @@ def main() -> int:
     art_worker.start()
     worker = threading.Thread(
         target=run_worker,
-        args=(meta_path, bridge, artwork, config, jobs, stop_event, state, progress, mpris, debouncer, art_worker),
+        args=(
+            meta_path, bridge, artwork, config, idle_config, tunnel, jobs,
+            stop_event, state, progress, mpris, debouncer, art_worker,
+        ),
         daemon=True,
     )
     worker.start()
@@ -308,6 +324,8 @@ def main() -> int:
                     uxplay=(proc, uxplay_dead) if proc is not None else None,
                     config_path=config_path,
                     cover_path=image_path,
+                    idle_config=idle_config,
+                    on_idle_change=lambda: jobs.put("idle-refresh"),
                     stop_event=stop_event,
                     activate_discord=activate_discord,
                     on_tick=check_uxplay_alive,

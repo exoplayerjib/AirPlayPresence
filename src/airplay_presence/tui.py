@@ -29,7 +29,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Label, RichLog, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, RichLog, Select, Static
 
 from .constants import (
     ART_TTL,
@@ -37,6 +37,7 @@ from .constants import (
     TUI_COMPACT_WIDTH,
     TUI_TICK,
 )
+from .artwork import idle_image_target, local_idle_image_ok
 
 log = logging.getLogger("airplay-presence")
 
@@ -202,6 +203,8 @@ class UiContext:
     artwork: object
     config_path: Path
     cover_path: Path
+    idle_config: object | None = None
+    on_idle_change: "Callable[[], None] | None" = None
     webui: object | None = None
     mpris: object | None = None
     uxplay: tuple | None = None
@@ -684,12 +687,70 @@ class AirPlayPresenceApp(App[None]):
         background: {ACCENT};
         color: #ffffff;
     }}
+
+    /* ---- custom presence modal ---- */
+    IdlePresenceScreen {{
+        align: center middle;
+    }}
+    #idle-dialog {{
+        width: 94%;
+        max-width: 110;
+        height: 90%;
+        background: {CARD_BG};
+        border: round {ACCENT};
+        padding: 1 2;
+    }}
+    #idle-title {{
+        height: 1;
+        text-style: bold;
+        color: {ACCENT_SOFT};
+    }}
+    #idle-sub {{
+        height: auto;
+        color: {DIM};
+        padding-bottom: 1;
+    }}
+    #idle-dialog .card {{
+        width: 100%;
+        margin: 0 0 1 0;
+        border: round {LINE};
+    }}
+    #idle-dialog .field-label {{
+        height: 1;
+        color: {DIM};
+        padding: 0 1;
+    }}
+    #idle-dialog Input, #idle-dialog Select {{
+        margin: 0 0 1 0;
+    }}
+    #idle-image-status {{
+        height: auto;
+        color: {DIM};
+        padding: 0 1 1 1;
+    }}
+    #idle-actions {{
+        height: 1;
+    }}
+    #idle-actions Button {{
+        height: 1;
+        min-width: 0;
+        border: none;
+        margin-right: 1;
+        padding: 0 2;
+        background: #222838;
+        color: {TEXT};
+    }}
+    #idle-actions Button:hover {{
+        background: {ACCENT};
+        color: #ffffff;
+    }}
     """
 
     BINDINGS = [
         Binding("q", "quit_app", "Quit", show=False),
         Binding("l", "toggle_logs", "Logs", show=False),
         Binding("c", "art_cache", "Art cache", show=False),
+        Binding("i", "idle_presence", "Idle presence", show=False),
         Binding("w", "web_ui", "Web UI", show=False),
         Binding("x", "stop_webui", "Stop web UI", show=False),
         Binding("a", "approve_discord", "Start Discord", show=False),
@@ -786,6 +847,7 @@ class AirPlayPresenceApp(App[None]):
             with Horizontal(id="actions"):
                 yield Button("L  Logs", id="btn-log")
                 yield Button("C  Art cache", id="btn-art")
+                yield Button("I  Idle presence", id="btn-idle")
                 yield Button("W  Launch web UI", id="btn-web")
                 yield Button("X  Stop web UI", id="btn-web-stop")
                 yield Button("A  Start Discord", id="btn-approve", variant="warning")
@@ -856,6 +918,14 @@ class AirPlayPresenceApp(App[None]):
     def gated(self) -> bool:
         return bool(getattr(self.bridge, "gate_required", False)) and not self.bridge.activated
 
+    @property
+    def idle_enabled(self) -> bool:
+        config = self.ctx.idle_config
+        try:
+            return bool(config.get().get("enabled")) if config is not None else False
+        except Exception:
+            return False
+
     def _set(self, selector: str, value: str) -> None:
         text = str(value)
         if self._statics.get(selector) == text:
@@ -914,7 +984,11 @@ class AirPlayPresenceApp(App[None]):
             "rejected client ID": "error",
         }.get(dstatus, "dim")
         if self.gated:
-            dstatus, dtone = "on hold", "warn"
+            dstatus, dtone = (
+                ("fallback", "warn")
+                if getattr(bridge, "ipc_open", False)
+                else ("on hold", "warn")
+            )
         self.query_one("#pill-discord", Pill).set(dstatus, dtone)
 
         mpris = self.ctx.mpris
@@ -961,6 +1035,8 @@ class AirPlayPresenceApp(App[None]):
                 text = "Tunnel address found — waiting for it to become reachable before publishing to Discord."
             else:
                 text = "Starting the cover-art tunnel… Discord presence will begin as soon as it is ready."
+            if self.idle_enabled:
+                text += " A custom presence is already live on Discord."
             button_visible = True
         elif tunnel["enabled"] and self.bridge.activated and not ready and status not in ("disabled",):
             tone = "warn"
@@ -1038,7 +1114,10 @@ class AirPlayPresenceApp(App[None]):
 
         notes: list[str] = []
         if has_track and self.gated:
-            notes.append("staged — Discord presence starts once the tunnel is ready")
+            if str(snap.get("mode") or "").startswith("fallback:") and self.idle_enabled:
+                notes.append("music staged — custom presence is live until the tunnel is ready")
+            else:
+                notes.append("staged — Discord presence starts once the tunnel is ready")
         line = snap.get("status_line")
         if line:
             notes.append(f"member list: {line}")
@@ -1050,10 +1129,18 @@ class AirPlayPresenceApp(App[None]):
     def _refresh_cards(self) -> None:
         snap = self.ctx.state.snapshot()
         payload = self.ctx.state.payload() or {}
+        mode = str(snap.get("mode") or "cleared")
+        fallback_payload = self.ctx.state.idle_payload() or {}
+        fallback = mode.startswith("fallback:") and bool(fallback_payload)
+        if fallback:
+            payload = fallback_payload
         bridge = self.bridge
         gated = self.gated
 
-        if gated:
+        if fallback:
+            label = mode.split(":", 1)[1].replace("-", " ").upper()
+            pstate_text, pstate_style = f"CUSTOM · {label}", f"bold {WARN}"
+        elif gated:
             pstate_text, pstate_style = "STAGED (awaiting tunnel)", f"bold {WARN}"
         elif self.ctx.dry_run:
             pstate_text, pstate_style = "DRY-RUN", f"bold {ACCENT_SOFT}"
@@ -1075,7 +1162,12 @@ class AirPlayPresenceApp(App[None]):
                     timer += " (ended)"
 
         cover = payload.get("large_image") or ""
-        cover_text = _short_url(cover, 58) if cover else "none (search sources may fill it in)"
+        if cover:
+            cover_text = _short_url(cover, 58)
+        elif fallback:
+            cover_text = "none (set an image with I)"
+        else:
+            cover_text = "none (search sources may fill it in)"
 
         rows_discord: list[tuple[str, str, str | None]] = [
             ("state", pstate_text, pstate_style),
@@ -1112,7 +1204,10 @@ class AirPlayPresenceApp(App[None]):
 
         dstatus = getattr(bridge, "status", "connected" if bridge.connected else "connecting")
         if gated:
-            d_text = "on hold — awaiting tunnel or approval"
+            if getattr(bridge, "ipc_open", False):
+                d_text = "custom presence live · music on hold"
+            else:
+                d_text = "on hold — awaiting tunnel or approval"
             d_style = WARN
         else:
             d_text = dstatus
@@ -1139,15 +1234,31 @@ class AirPlayPresenceApp(App[None]):
         else:
             web_text, web_style = "stopped — press W to launch", DIM
 
+        idle_config = self.ctx.idle_config
+        idle_cfg: dict = idle_config.get() if idle_config is not None else {}
+        if not idle_cfg:
+            idle_text, idle_style = "disabled (no file)", f"dim {FAINT}"
+        elif idle_cfg.get("enabled"):
+            idle_text = f"enabled · {idle_cfg.get('activity_type', 'listening')}"
+            idle_style = OK
+        else:
+            idle_text, idle_style = "disabled — press I to set up", DIM
+
         rows_session: list[tuple[str, str, str | None]] = [
             ("uxplay", ux_text, ux_style),
             ("tunnel", tun_text, tun_style),
             ("discord", d_text, d_style),
             ("mpris", mp_text, mp_style),
             ("web ui", web_text, web_style),
+            ("idle presence", idle_text, idle_style),
             ("cover file", self._cover_summary(), None),
             ("cover path", str(self.ctx.cover_path), f"dim {FAINT}"),
             ("config", str(self.ctx.config_path), f"dim {FAINT}"),
+            (
+                "idle file",
+                str(idle_config.path) if idle_config is not None else "-",
+                f"dim {FAINT}",
+            ),
         ]
         self.query_one("#rows-session", KeyValuePanel).set_rows(rows_session)
 
@@ -1172,7 +1283,7 @@ class AirPlayPresenceApp(App[None]):
         approve_label = "A  Start Discord"
         approve_visible = self.gated
         web_running = bool(webui is not None and getattr(webui, "enabled", True) and webui.running)
-        hint = "L logs · C art cache · W web UI · Q quit"
+        hint = "L logs · C art cache · I idle presence · W web UI · Q quit"
         if self.log_mode != "closed":
             hint = "↑↓ scroll · drag select + y copy · Y copy all · G follow · F full · L close"
 
@@ -1407,6 +1518,15 @@ class AirPlayPresenceApp(App[None]):
         except Exception:
             log.exception("could not open the art cache screen")
 
+    def action_idle_presence(self) -> None:
+        if self.ctx.idle_config is None:
+            self.notify("custom presence is unavailable (no config file)", severity="warning")
+            return
+        try:
+            self.push_screen(IdlePresenceScreen(self.ctx))
+        except Exception:
+            log.exception("could not open the custom presence screen")
+
     def action_web_ui(self) -> None:
         webui = self.ctx.webui
         if webui is None or not getattr(webui, "enabled", True):
@@ -1555,6 +1675,8 @@ class AirPlayPresenceApp(App[None]):
             self.action_toggle_logs()
         elif button_id == "btn-art":
             self.action_art_cache()
+        elif button_id == "btn-idle":
+            self.action_idle_presence()
         elif button_id == "btn-web":
             self.action_web_ui()
         elif button_id == "btn-web-stop":
@@ -1616,6 +1738,210 @@ class AirPlayPresenceApp(App[None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "log-search":
             self.set_focus(None)
+
+
+class IdlePresenceScreen(ModalScreen[None]):
+    """Editor for the easy-to-edit custom presence file (`idle-presence.conf`)."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss_screen", "Close", show=False),
+        Binding("ctrl+s", "save", "Save", show=False),
+    ]
+
+    def __init__(self, ctx: UiContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+    def _config(self):
+        return self.ctx.idle_config
+
+    def _cfg(self) -> dict:
+        config = self._config()
+        return config.get() if config is not None else {}
+
+    def compose(self) -> ComposeResult:
+        cfg = self._cfg()
+        with VerticalScroll(id="idle-dialog"):
+            yield Label("Custom Discord presence", id="idle-title")
+            yield Static("", id="idle-sub")
+            with Vertical(classes="card"):
+                yield Label("Lines", classes="card-title")
+                yield Label("Activity type", classes="field-label")
+                yield Select(
+                    [
+                        ("Listening", "listening"),
+                        ("Playing", "playing"),
+                        ("Watching", "watching"),
+                        ("Competing", "competing"),
+                    ],
+                    value=cfg.get("activity_type", "listening"),
+                    allow_blank=False,
+                    id="idle-type",
+                )
+                for key, label in (
+                    ("name", "Line 1 (bold)"),
+                    ("details", "Line 2"),
+                    ("state", "Line 3"),
+                    ("large_text", "Line 4 (image hover text)"),
+                ):
+                    yield Label(label, classes="field-label")
+                    yield Input(value=str(cfg.get(key) or ""), id=f"idle-{key}")
+            with Vertical(classes="card"):
+                yield Label("Image", classes="card-title")
+                yield Label(
+                    "https URL, Discord asset key, or local file path",
+                    classes="field-label",
+                )
+                yield Input(value=str(cfg.get("image") or ""), id="idle-image")
+                yield Static("", id="idle-image-status")
+            with Vertical(classes="card"):
+                yield Label("Behavior", classes="card-title")
+                yield Checkbox(
+                    "Show this presence when stopped, paused, or pre-tunnel",
+                    value=bool(cfg.get("enabled")),
+                    id="idle-enabled",
+                )
+                yield Checkbox(
+                    "Show an elapsed timer",
+                    value=bool(cfg.get("show_timer")),
+                    id="idle-timer",
+                )
+                yield Label("Member list shows", classes="field-label")
+                yield Select(
+                    [
+                        ("First line", "name"),
+                        ("Second line", "details"),
+                        ("Third line", "state"),
+                    ],
+                    value=cfg.get("status_display", "name"),
+                    allow_blank=False,
+                    id="idle-status_display",
+                )
+            with Horizontal(id="idle-actions"):
+                yield Button("Save", id="idle-save", variant="primary")
+                yield Button("Reload", id="idle-reload")
+                yield Button("Copy path", id="idle-copy")
+                yield Button("Close", id="idle-close")
+
+    def on_mount(self) -> None:
+        self._refresh_status()
+
+    # ------------------------------------------------------------ helpers
+    def _fill(self, cfg: dict) -> None:
+        try:
+            self.query_one("#idle-type", Select).value = cfg.get(
+                "activity_type", "listening"
+            )
+            for key in ("name", "details", "state", "large_text", "image"):
+                self.query_one(f"#idle-{key}", Input).value = str(cfg.get(key) or "")
+            self.query_one("#idle-status_display", Select).value = cfg.get(
+                "status_display", "name"
+            )
+            self.query_one("#idle-enabled", Checkbox).value = bool(cfg.get("enabled"))
+            self.query_one("#idle-timer", Checkbox).value = bool(cfg.get("show_timer"))
+        except Exception:
+            log.debug("could not fill the custom presence form", exc_info=True)
+
+    def _collect(self) -> dict:
+        def text(key: str) -> str:
+            return self.query_one(f"#idle-{key}", Input).value
+
+        return {
+            "enabled": self.query_one("#idle-enabled", Checkbox).value,
+            "activity_type": str(self.query_one("#idle-type", Select).value),
+            "name": text("name"),
+            "details": text("details"),
+            "state": text("state"),
+            "large_text": text("large_text"),
+            "image": text("image"),
+            "status_display": str(self.query_one("#idle-status_display", Select).value),
+            "show_timer": self.query_one("#idle-timer", Checkbox).value,
+        }
+
+    def _refresh_status(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        cfg = config.get()
+        kind, path = idle_image_target(cfg.get("image"), config.path.parent)
+        if kind == "none":
+            status = "no image — Discord shows the text lines only"
+        elif kind == "url":
+            status = "image URL — works immediately"
+        elif kind == "asset":
+            status = "Discord asset key — works immediately"
+        elif path is not None and local_idle_image_ok(path):
+            status = "local image — served via the tunnel once it is ready"
+        else:
+            status = f"local image missing or unsupported: {path}"
+        tunnel = self.ctx.tunnel
+        ready = bool(tunnel is not None and tunnel.ready)
+        detail = "tunnel ready" if ready else "tunnel not ready yet"
+        self.query_one("#idle-sub", Static).update(
+            Text(f"{config.path}  ·  {detail}", style=FAINT)
+        )
+        self.query_one("#idle-image-status", Static).update(Text(status, style=DIM))
+
+    def _notify_change(self) -> None:
+        callback = self.ctx.on_idle_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            log.exception("custom presence refresh callback failed")
+
+    # ------------------------------------------------------------ actions
+    def action_dismiss_screen(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        try:
+            config.set(self._collect())
+        except ValueError:
+            self.app.notify("could not save: invalid values", severity="error")
+            return
+        self._fill(config.get())
+        self._refresh_status()
+        self._notify_change()
+        self.app.notify("custom presence saved", timeout=3)
+
+    def action_reload(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        config.reload_if_changed()
+        self._fill(config.get())
+        self._refresh_status()
+        self.app.notify("reloaded from file", timeout=2)
+
+    def action_copy_path(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        text = str(config.path)
+        try:
+            self.app.copy_to_clipboard(text)
+        except Exception:
+            log.debug("OSC52 copy failed", exc_info=True)
+        threading.Thread(
+            target=copy_to_system_clipboard, args=(text,), daemon=True, name="clipboard"
+        ).start()
+        self.app.notify(f"copied {text}", timeout=3)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id or ""
+        if button_id == "idle-save":
+            self.action_save()
+        elif button_id == "idle-reload":
+            self.action_reload()
+        elif button_id == "idle-copy":
+            self.action_copy_path()
+        elif button_id == "idle-close":
+            self.dismiss(None)
 
 
 class CoverArtCacheScreen(ModalScreen[None]):

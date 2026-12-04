@@ -39,6 +39,11 @@ def parse_args() -> argparse.Namespace:
         help="publish Discord presence immediately even if the cover-art tunnel is not ready yet (skips the startup approval prompt)",
     )
     parser.add_argument("--config", default=None, help="path for the presence-lines config (default ~/.config/airplay-presence/config.json)")
+    parser.add_argument(
+        "--idle-config",
+        default=None,
+        help="path for the custom presence file shown when idle/paused/pre-tunnel (default: idle-presence.conf next to config.json)",
+    )
     parser.add_argument("--no-uxplay", action="store_true", help="do not spawn uxplay; watch files written by an externally started uxplay")
     parser.add_argument("--debounce", type=float, default=1.5, help="seconds to wait after the last metadata file event; rapid track changes within this window collapse into one update")
     parser.add_argument("--min-interval", type=float, default=5.0, help="minimum seconds between Discord updates; the presence is also re-sent at this cadence even when unchanged")

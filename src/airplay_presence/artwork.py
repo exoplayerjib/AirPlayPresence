@@ -17,6 +17,7 @@ from pathlib import Path
 from .constants import (
     ART_TTL,
     DEEZER_SEARCH_URL,
+    IDLE_IMAGE_MAX_BYTES,
     MIN_ART_BYTES,
     ART_SETTLE_TIMEOUT,
 )
@@ -27,11 +28,85 @@ log = logging.getLogger("airplay-presence")
 def valid_art_bytes(data: bytes) -> bool:
     return len(data) >= MIN_ART_BYTES and data[:2] == b"\xff\xd8" and b"\xff\xd9" in data[-4:]
 
+_IDLE_IMAGE_CACHE: dict[str, tuple[tuple[int, int], bool]] = {}
+_IDLE_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
+def detect_image_mime(data: bytes) -> str | None:
+    """Recognise the formats Discord accepts for a custom presence image."""
+    if len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def idle_image_target(value: str | None, base_dir: Path | None = None) -> tuple[str, Path | None]:
+    """Classify a configured image: url, asset, local, or none (plus its path)."""
+    text = (value or "").strip()
+    if not text:
+        return "none", None
+    if text.lower().startswith(("http://", "https://")):
+        return "url", None
+    path = Path(text).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        path = base_dir / path
+    if text.startswith(("/", "~", "./", "../")) or "/" in text or "\\" in text:
+        return "local", path
+    if path.exists() or path.suffix.lower() in _IDLE_IMAGE_SUFFIXES:
+        return "local", path
+    return "asset", None
+
+
+def read_idle_image(value: str | None, base_dir: Path | None = None) -> tuple[bytes, str] | None:
+    """The configured local image bytes + mime type, or None if missing/invalid."""
+    kind, path = idle_image_target(value, base_dir)
+    if kind != "local" or path is None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(IDLE_IMAGE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > IDLE_IMAGE_MAX_BYTES:
+        return None
+    mime = detect_image_mime(data)
+    return (data, mime) if mime else None
+
+
+def local_idle_image_ok(path: Path) -> bool:
+    """Cheap, stamp-cached validity check for the worker's heartbeat path."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    stamp = (stat.st_size, stat.st_mtime_ns)
+    cached = _IDLE_IMAGE_CACHE.get(str(path))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    ok = False
+    if 0 < stat.st_size <= IDLE_IMAGE_MAX_BYTES:
+        try:
+            with path.open("rb") as handle:
+                ok = detect_image_mime(handle.read(16)) is not None
+        except OSError:
+            ok = False
+    _IDLE_IMAGE_CACHE[str(path)] = (stamp, ok)
+    return ok
+
 _image_nonce = itertools.count(1)
 
 
 def fresh_image_url(url: str) -> str:
-    return f"{url}?v={next(_image_nonce)}"
+    # the nonce must append safely to URLs that already carry a query string
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}v={next(_image_nonce)}"
 
 
 def read_valid_art(path: Path, accept=None) -> bytes | None:

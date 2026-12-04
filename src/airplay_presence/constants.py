@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from pypresence import StatusDisplayType
+from pypresence import ActivityType, StatusDisplayType
 
 FIELD_LIMIT = 128
 ART_TTL = 60 * 60
@@ -29,7 +29,10 @@ PROGRESS_RE = re.compile(
     r" remaining:\s*(\d+):(\d+);"
     r" track length (\d+):(\d+)"
 )
-IDENTITY_KEYS = ("name", "details", "state", "large_image", "large_text", "status_display_type")
+IDENTITY_KEYS = (
+    "name", "details", "state", "large_image", "large_text",
+    "status_display_type", "activity_type",
+)
 SLOTS = ("name", "details", "state", "large_text")
 SOURCE_FIELDS = ("title", "artist", "album", "album artist", "genre")
 APPLE_MUSIC = "apple music"
@@ -53,6 +56,27 @@ DEFAULT_CONFIG = {
 }
 ROTATION_MIN_INTERVAL = 10
 ROTATION_MAX_INTERVAL = 600
+IDLE_CONFIG_FILENAME = "idle-presence.conf"
+IDLE_ART_ROUTE = "/idle-art"
+IDLE_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+ACTIVITY_TYPE_OPTIONS = ("listening", "playing", "watching", "competing")
+ACTIVITY_TYPE_MAP = {
+    "listening": ActivityType.LISTENING,
+    "playing": ActivityType.PLAYING,
+    "watching": ActivityType.WATCHING,
+    "competing": ActivityType.COMPETING,
+}
+DEFAULT_IDLE_CONFIG = {
+    "enabled": False,
+    "activity_type": "listening",
+    "name": "Apple Music",
+    "details": "Idle",
+    "state": "Waiting for AirPlay",
+    "large_text": "AirPlayPresence",
+    "image": "",
+    "status_display": "name",
+    "show_timer": False,
+}
 RING_CAPACITY = 2000
 TUI_TICK = 0.25
 TUI_COMPACT_WIDTH = 100

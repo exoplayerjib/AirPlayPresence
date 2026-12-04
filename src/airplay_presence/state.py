@@ -108,6 +108,10 @@ class AppState:
         self._paused = False
         self._status_line: str | None = None
         self._payload: dict | None = None
+        # what Discord is actually showing: cleared | music | fallback:<reason>
+        self._mode = "cleared"
+        self._idle_since: float | None = None
+        self._idle_payload: dict | None = None
 
     def set_payload(self, payload: dict | None) -> None:
         with self._lock:
@@ -116,6 +120,19 @@ class AppState:
     def payload(self) -> dict | None:
         with self._lock:
             return dict(self._payload) if self._payload else None
+
+    def set_idle_payload(self, payload: dict | None) -> None:
+        with self._lock:
+            self._idle_payload = dict(payload) if payload else None
+
+    def idle_payload(self) -> dict | None:
+        with self._lock:
+            return dict(self._idle_payload) if self._idle_payload else None
+
+    def set_mode(self, mode: str, idle_since: float | None = None) -> None:
+        with self._lock:
+            self._mode = mode
+            self._idle_since = idle_since
 
     def set_now_playing(self, meta: dict, image: str | None) -> None:
         with self._lock:
@@ -143,13 +160,23 @@ class AppState:
             image = self._image
             paused = self._paused
             status_line = self._status_line
+            mode = self._mode
+            idle_since = self._idle_since
         if not meta:
-            return {"playing": False, "paused": False, "status_line": status_line}
+            return {
+                "playing": False,
+                "paused": False,
+                "status_line": status_line,
+                "mode": mode,
+                "idle_since": idle_since,
+            }
         progress = self._progress.snapshot()
         return {
             "playing": not paused,
             "paused": paused,
             "status_line": status_line,
+            "mode": mode,
+            "idle_since": idle_since,
             "title": meta.get("title"),
             "artist": meta.get("artist") or "",
             "album": meta.get("album") or "",

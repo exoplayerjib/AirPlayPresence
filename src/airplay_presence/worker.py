@@ -8,14 +8,16 @@ from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
 
-from .artwork import ArtworkResolver, ArtWorker, fresh_image_url
-from .config import PresenceConfig
+from .artwork import (
+    ArtworkResolver, ArtWorker, fresh_image_url, idle_image_target, local_idle_image_ok,
+)
+from .config import IdlePresenceConfig, PresenceConfig
 from .constants import (
-    HEARTBEAT_QUIET, PAUSE_TIMEOUT, PROGRESS_WAIT, RESUME_THROTTLE, SEEK_BASE_MAX_AGE,
-    STATUS_DISPLAY_MAP,
+    HEARTBEAT_QUIET, IDLE_ART_ROUTE, PAUSE_TIMEOUT, PROGRESS_WAIT, RESUME_THROTTLE,
+    SEEK_BASE_MAX_AGE, STATUS_DISPLAY_MAP,
 )
 from .mpris import MprisServer
-from .presence import PresenceBridge, build_payload, slot_value
+from .presence import PresenceBridge, build_idle_payload, build_payload, slot_value
 from .state import AppState, ProgressState
 from .utils import parse_metadata
 from .uxplay import new_track_signature
@@ -100,6 +102,8 @@ def run_worker(
     bridge: PresenceBridge,
     artwork: ArtworkResolver,
     config: PresenceConfig,
+    idle_config: IdlePresenceConfig,
+    tunnel,
     jobs: "queue.Queue[str | tuple]",
     stop_event: threading.Event,
     state: AppState,
@@ -111,8 +115,52 @@ def run_worker(
     def identity_of(meta: dict) -> tuple[str, str, str]:
         return (meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "")
 
+    def idle_image_url(cfg: dict) -> str | None:
+        """Resolve the configured image to the value Discord should receive."""
+        kind, path = idle_image_target(cfg.get("image"), idle_config.path.parent)
+        if kind == "url":
+            return fresh_image_url(str(cfg.get("image") or "").strip())
+        if kind == "asset":
+            return str(cfg.get("image") or "").strip() or None
+        if kind == "local" and path is not None:
+            # local files ride the same tunnel as cover art; nothing is
+            # served before the endpoint is actually reachable
+            if tunnel.ready and tunnel.url and local_idle_image_ok(path):
+                return fresh_image_url(f"{tunnel.url}{IDLE_ART_ROUTE}")
+        return None
+
+    def publish_idle(reason: str, force: bool = False, throttle: float | None = RESUME_THROTTLE) -> None:
+        """Show the custom presence (or clear Discord when it is disabled)."""
+        nonlocal current_idle_reason, idle_since, idle_tunnel_gen
+        cfg = idle_config.get()
+        if not cfg.get("enabled"):
+            if current_idle_reason is not None:
+                log.info("custom presence disabled, clearing Discord presence")
+            current_idle_reason = None
+            idle_since = None
+            state.set_idle_payload(None)
+            state.set_mode("cleared")
+            bridge.clear()
+            return
+        bridge.allow_ipc("custom presence enabled")
+        if idle_since is None:
+            idle_since = time.time()
+        payload = build_idle_payload(cfg, idle_image_url(cfg), idle_since)
+        previous = current_idle_reason
+        current_idle_reason = reason
+        idle_tunnel_gen = artwork.tunnel_generation
+        state.set_idle_payload(payload)
+        state.set_mode(f"fallback:{reason}", idle_since)
+        state.set_status_line(str(cfg.get("status_display") or "name"))
+        if previous != reason:
+            log.info("discord: custom presence active (%s)", reason)
+        else:
+            log.debug("discord: custom presence refreshed (%s)", reason)
+        if bridge.ipc_open:
+            bridge.update(payload, throttle=throttle, force=force)
+
     def send_update(meta: dict, wait_progress: bool, throttle: float | None = None, force: bool = False) -> None:
-        nonlocal last_identity, last_seen_position, timer_pending, pending_prior, current_meta, current_image, last_payload, last_tunnel_gen
+        nonlocal last_identity, last_seen_position, timer_pending, pending_prior, current_meta, current_image, last_payload, last_tunnel_gen, idle_since, current_idle_reason
         last_seen_position = None
         identity = identity_of(meta)
         changed = identity != last_identity
@@ -160,14 +208,18 @@ def run_worker(
         )
         if bridge.activated:
             bridge.update(payload, throttle=throttle, force=force)
+            idle_since = None
+            current_idle_reason = None
+            state.set_mode("music")
+            state.set_idle_payload(None)
         else:
             log.debug("discord: presence gated (waiting for tunnel/approval), payload staged")
+            publish_idle("pre-tunnel")
         last_payload = payload
         state.set_payload(payload)
 
     def clear_presence(paused: bool) -> None:
         nonlocal last_identity, current_meta, current_image
-        bridge.clear()
         state.set_payload(None)
         if paused:
             state.set_paused()
@@ -180,6 +232,7 @@ def run_worker(
             if mpris is not None:
                 mpris.publish(None, None, paused=False)
         last_identity = None
+        publish_idle("paused" if paused else "idle")
 
     def apply_art(key: tuple[str, str], url: str | None) -> None:
         """Attach an asynchronously resolved art URL to the current track.
@@ -225,6 +278,9 @@ def run_worker(
     rot_idx = 0
     last_rotation = time.monotonic()
     last_tunnel_gen = artwork.tunnel_generation
+    idle_since: float | None = None
+    current_idle_reason: str | None = None
+    idle_tunnel_gen = artwork.tunnel_generation
 
     def status_line_for(mapping: dict) -> str:
         order = mapping.get("status_rotation_order") or []
@@ -244,8 +300,22 @@ def run_worker(
             # fraction of a second before the pause watchdog clears it
             if progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True) is None:
                 log.debug("discord: gate opened while idle/paused, not publishing")
+                if current_idle_reason is not None:
+                    # refresh the same fallback (a local idle image can now
+                    # be served through the freshly ready tunnel)
+                    publish_idle(current_idle_reason, force=True)
                 return
             job = "refresh"
+        if job == "idle-refresh":
+            # saved from the TUI/web UI (or the file changed): only repaint
+            # Discord when the fallback is the activity actually on screen
+            if current_idle_reason is not None:
+                publish_idle(current_idle_reason, force=True)
+            elif not active:
+                publish_idle("idle", force=True)
+            else:
+                log.debug("custom presence saved; music presence stays live")
+            return
         if job == "clear":
             log.info("metadata file gone or empty, clearing presence")
             clear_presence(paused=False)
@@ -271,6 +341,11 @@ def run_worker(
             last_seen_seek = progress.seek_seq
             active = True
 
+    # startup: fill Discord with the custom presence right away when enabled
+    # (otherwise the presence gate stays closed until the tunnel is ready)
+    if idle_config.get().get("enabled"):
+        publish_idle("idle")
+
     while not stop_event.is_set():
         try:
             first = jobs.get(timeout=0.5)
@@ -293,6 +368,11 @@ def run_worker(
             for job in batch:
                 handle_job(job)
             continue
+        if idle_config.reload_if_changed():
+            if current_idle_reason is not None:
+                publish_idle(current_idle_reason, force=True)
+            elif not active:
+                publish_idle("idle", force=True)
         if active and progress.stale(PAUSE_TIMEOUT):
             log.info("playback paused or stream ended, clearing presence")
             clear_presence(paused=True)
@@ -335,6 +415,18 @@ def run_worker(
                     (current_meta.get("title") or "", current_meta.get("artist") or ""),
                     image_url,
                 ))
+        elif (
+            current_idle_reason is not None
+            and artwork.tunnel_generation != idle_tunnel_gen
+        ):
+            # a local idle image is served through the tunnel too: refresh the
+            # custom presence the moment the endpoint changes (ready/lost)
+            idle_tunnel_gen = artwork.tunnel_generation
+            log.debug(
+                "tunnel endpoint changed (gen %s), refreshing custom presence",
+                idle_tunnel_gen,
+            )
+            publish_idle(current_idle_reason)
         elif (
             last_payload is not None
             and bridge.activated
@@ -390,4 +482,13 @@ def run_worker(
                 if meta and meta.get("title"):
                     log.info("track progress arrived, refreshing presence timer")
                     send_update(meta, wait_progress=False, throttle=RESUME_THROTTLE)
+        # custom-presence keep-alive: a separate check, because the idle/paused
+        # branch above owns the tick whenever no track is active
+        if (
+            current_idle_reason is not None
+            and bridge.ipc_open
+            and bridge.idle_for() >= bridge.min_interval
+            and time.monotonic() - debouncer.last_schedule >= HEARTBEAT_QUIET
+        ):
+            publish_idle(current_idle_reason, force=True, throttle=None)
     bridge.close()
