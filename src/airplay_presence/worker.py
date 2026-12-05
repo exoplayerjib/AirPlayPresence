@@ -145,7 +145,9 @@ def run_worker(
         bridge.allow_ipc("custom presence enabled")
         if idle_since is None:
             idle_since = time.time()
-        payload = build_idle_payload(cfg, idle_image_url(cfg), idle_since)
+        payload = build_idle_payload(
+            cfg, idle_image_url(cfg), idle_since, config.get()
+        )
         previous = current_idle_reason
         current_idle_reason = reason
         idle_tunnel_gen = artwork.tunnel_generation
@@ -316,6 +318,19 @@ def run_worker(
             else:
                 log.debug("custom presence saved; music presence stays live")
             return
+        if job == "buttons-refresh":
+            # custom buttons saved: repaint whichever activity Discord is
+            # showing right now (music, pre-tunnel custom, paused or idle)
+            if active and current_meta is not None:
+                send_update(
+                    current_meta, wait_progress=False,
+                    throttle=RESUME_THROTTLE, force=True,
+                )
+            elif current_idle_reason is not None:
+                publish_idle(current_idle_reason, force=True)
+            else:
+                log.debug("custom buttons saved; nothing is showing on Discord")
+            return
         if job == "clear":
             log.info("metadata file gone or empty, clearing presence")
             clear_presence(paused=False)
@@ -358,8 +373,16 @@ def run_worker(
                     nxt = jobs.get_nowait()
                     # consecutive plain jobs collapse into the newest (burst
                     # coalescing), but an art result never swallows a pending
-                    # update/clear — dropping that would skip a publish
-                    if isinstance(nxt, str) and isinstance(batch[-1], str):
+                    # update/clear — dropping that would skip a publish.
+                    # buttons-refresh is never merged either way: it must not
+                    # swallow a queued clear/activate, and a following update
+                    # must still re-read the metadata file.
+                    if (
+                        isinstance(nxt, str)
+                        and isinstance(batch[-1], str)
+                        and nxt != "buttons-refresh"
+                        and batch[-1] != "buttons-refresh"
+                    ):
                         batch[-1] = nxt
                     else:
                         batch.append(nxt)

@@ -38,6 +38,9 @@ from .constants import (
     TUI_TICK,
 )
 from .artwork import idle_image_target, local_idle_image_ok
+from .config import normalize_buttons_config
+from .constants import BUTTON_LABEL_LIMIT, BUTTON_MAX_COUNT, BUTTON_URL_LIMIT, DEFAULT_BUTTON
+from .presence import resolve_button
 
 log = logging.getLogger("airplay-presence")
 
@@ -203,8 +206,10 @@ class UiContext:
     artwork: object
     config_path: Path
     cover_path: Path
+    config: object | None = None
     idle_config: object | None = None
     on_idle_change: "Callable[[], None] | None" = None
+    on_buttons_change: "Callable[[], None] | None" = None
     webui: object | None = None
     mpris: object | None = None
     uxplay: tuple | None = None
@@ -774,6 +779,63 @@ class AirPlayPresenceApp(App[None]):
         background: {ACCENT};
         color: #ffffff;
     }}
+
+    /* ---- custom buttons modal ---- */
+    CustomButtonsScreen {{
+        align: center middle;
+    }}
+    #buttons-dialog {{
+        width: 94%;
+        max-width: 110;
+        height: 90%;
+        background: {CARD_BG};
+        border: round {ACCENT};
+        padding: 1 2;
+    }}
+    #buttons-title {{
+        height: 1;
+        text-style: bold;
+        color: {ACCENT_SOFT};
+    }}
+    #buttons-sub {{
+        height: auto;
+        color: {DIM};
+        padding-bottom: 1;
+    }}
+    #buttons-dialog .card {{
+        width: 100%;
+        margin: 0 0 1 0;
+        border: round {LINE};
+    }}
+    #buttons-dialog .field-label {{
+        height: 1;
+        color: {DIM};
+        padding: 0 1;
+    }}
+    #buttons-dialog Input {{
+        margin: 0 0 1 0;
+    }}
+    .button-status {{
+        height: auto;
+        color: {DIM};
+        padding: 0 1 1 1;
+    }}
+    #buttons-actions {{
+        height: 1;
+    }}
+    #buttons-actions Button {{
+        height: 1;
+        min-width: 0;
+        border: none;
+        margin-right: 1;
+        padding: 0 2;
+        background: #222838;
+        color: {TEXT};
+    }}
+    #buttons-actions Button:hover {{
+        background: {ACCENT};
+        color: #ffffff;
+    }}
     """
 
     BINDINGS = [
@@ -781,6 +843,7 @@ class AirPlayPresenceApp(App[None]):
         Binding("l", "toggle_logs", "Logs", show=False),
         Binding("c", "art_cache", "Art cache", show=False),
         Binding("i", "idle_presence", "Idle presence", show=False),
+        Binding("b", "custom_buttons", "Buttons", show=False),
         Binding("w", "web_ui", "Web UI", show=False),
         Binding("x", "stop_webui", "Stop web UI", show=False),
         Binding("a", "approve_discord", "Start Discord", show=False),
@@ -878,6 +941,7 @@ class AirPlayPresenceApp(App[None]):
                 yield Button("L  Logs", id="btn-log")
                 yield Button("C  Art cache", id="btn-art")
                 yield Button("I  Idle presence", id="btn-idle")
+                yield Button("B  Buttons", id="btn-buttons")
                 yield Button("W  Launch web UI", id="btn-web")
                 yield Button("X  Stop web UI", id="btn-web-stop")
                 yield Button("A  Start Discord", id="btn-approve", variant="warning")
@@ -1206,6 +1270,7 @@ class AirPlayPresenceApp(App[None]):
             ("line 3 · state", str(payload.get("state") or "-"), None),
             ("line 4 · image text", str(payload.get("large_text") or "-"), None),
             ("cover", cover_text, None),
+            ("buttons", self._buttons_summary(payload), None),
             ("timer", timer, None),
             ("last send", fmt_ago(bridge.last_send_age), None),
             ("member list", str(snap.get("status_line") or "-"), None),
@@ -1274,6 +1339,8 @@ class AirPlayPresenceApp(App[None]):
         else:
             idle_text, idle_style = "disabled — press I to set up", DIM
 
+        buttons_text, buttons_style = self._buttons_status()
+
         rows_session: list[tuple[str, str, str | None]] = [
             ("uxplay", ux_text, ux_style),
             ("tunnel", tun_text, tun_style),
@@ -1281,6 +1348,7 @@ class AirPlayPresenceApp(App[None]):
             ("mpris", mp_text, mp_style),
             ("web ui", web_text, web_style),
             ("idle presence", idle_text, idle_style),
+            ("custom buttons", buttons_text, buttons_style),
             ("cover file", self._cover_summary(), None),
             ("cover path", str(self.ctx.cover_path), f"dim {FAINT}"),
             ("config", str(self.ctx.config_path), f"dim {FAINT}"),
@@ -1291,6 +1359,42 @@ class AirPlayPresenceApp(App[None]):
             ),
         ]
         self.query_one("#rows-session", KeyValuePanel).set_rows(rows_session)
+
+    def _presence_mapping(self) -> dict:
+        config = self.ctx.config
+        if config is None:
+            return {}
+        try:
+            return config.get()
+        except Exception:
+            return {}
+
+    def _buttons_summary(self, payload: dict) -> str:
+        buttons = payload.get("buttons") or []
+        if not buttons:
+            return "-"
+        parts = []
+        for button in buttons[:2]:
+            label = str(button.get("label") or "?")
+            url = _short_url(str(button.get("url") or ""), 34)
+            parts.append(f"{label} → {url}")
+        return "  ·  ".join(parts)
+
+    def _buttons_status(self) -> "tuple[str, str]":
+        mapping = self._presence_mapping()
+        if not mapping:
+            return "unavailable (no config)", f"dim {FAINT}"
+        if not mapping.get("buttons_enabled"):
+            return "disabled — press B to set up", DIM
+        count = sum(1 for slot in mapping.get("buttons") or [] if slot.get("enabled"))
+        scopes = []
+        if mapping.get("buttons_on_music"):
+            scopes.append("music")
+        if mapping.get("buttons_on_idle"):
+            scopes.append("idle")
+        scope_text = " + ".join(scopes) if scopes else "no scope selected"
+        style = OK if count else WARN
+        return f"enabled · {count} button(s) · {scope_text}", style
 
     def _cover_summary(self) -> str:
         return describe_cover(Path(self.ctx.cover_path))
@@ -1313,7 +1417,7 @@ class AirPlayPresenceApp(App[None]):
         approve_label = "A  Start Discord"
         approve_visible = self.gated
         web_running = bool(webui is not None and getattr(webui, "enabled", True) and webui.running)
-        hint = "L logs · C art cache · I idle presence · W web UI · Q quit"
+        hint = "L logs · C art cache · I idle presence · B buttons · W web UI · Q quit"
         if self.log_mode != "closed":
             hint = "↑↓ scroll · drag select + y copy · Y copy all · G follow · F full · L close"
 
@@ -1578,6 +1682,15 @@ class AirPlayPresenceApp(App[None]):
         except Exception:
             log.exception("could not open the custom presence screen")
 
+    def action_custom_buttons(self) -> None:
+        if self.ctx.config is None:
+            self.notify("custom buttons are unavailable (no config file)", severity="warning")
+            return
+        try:
+            self.push_screen(CustomButtonsScreen(self.ctx))
+        except Exception:
+            log.exception("could not open the custom buttons screen")
+
     def action_web_ui(self) -> None:
         webui = self.ctx.webui
         if webui is None or not getattr(webui, "enabled", True):
@@ -1728,6 +1841,8 @@ class AirPlayPresenceApp(App[None]):
             self.action_art_cache()
         elif button_id == "btn-idle":
             self.action_idle_presence()
+        elif button_id == "btn-buttons":
+            self.action_custom_buttons()
         elif button_id == "btn-web":
             self.action_web_ui()
         elif button_id == "btn-web-stop":
@@ -1992,6 +2107,235 @@ class IdlePresenceScreen(ModalScreen[None]):
         elif button_id == "idle-copy":
             self.action_copy_path()
         elif button_id == "idle-close":
+            self.dismiss(None)
+
+
+class CustomButtonsScreen(ModalScreen[None]):
+    """Editor for the up-to-two custom Discord Rich Presence buttons.
+
+    Discord shows at most two buttons; each needs a 1-32 character label and
+    an http(s) URL. Labels and URLs may embed track placeholders, which are
+    filled from the current track and skipped on the idle presence.
+    """
+
+    BINDINGS = [
+        Binding("escape", "dismiss_screen", "Close", show=False),
+        Binding("ctrl+s", "save", "Save", show=False),
+    ]
+
+    def __init__(self, ctx: UiContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+    def _config(self):
+        return self.ctx.config
+
+    def _cfg(self) -> dict:
+        config = self._config()
+        if config is None:
+            return normalize_buttons_config({})
+        try:
+            return config.get()
+        except Exception:
+            return normalize_buttons_config({})
+
+    def compose(self) -> ComposeResult:
+        cfg = self._cfg()
+        slots = [dict(slot) for slot in (cfg.get("buttons") or [])]
+        while len(slots) < BUTTON_MAX_COUNT:
+            slots.append(dict(DEFAULT_BUTTON))
+        with VerticalScroll(id="buttons-dialog"):
+            yield Label("Custom Discord buttons", id="buttons-title")
+            yield Static("", id="buttons-sub")
+            with Vertical(classes="card"):
+                yield Label("Show buttons", classes="card-title")
+                yield Checkbox(
+                    "Enable custom buttons",
+                    value=bool(cfg.get("buttons_enabled")),
+                    id="buttons-enabled",
+                )
+                yield Checkbox(
+                    "On the active music presence",
+                    value=bool(cfg.get("buttons_on_music")),
+                    id="buttons-on-music",
+                )
+                yield Checkbox(
+                    "On the custom idle / paused presence",
+                    value=bool(cfg.get("buttons_on_idle")),
+                    id="buttons-on-idle",
+                )
+                yield Label(
+                    "Placeholders: {title} {artist} {album} {album_artist} {genre} "
+                    "— URL-encoded inside links; buttons that need a track stay hidden "
+                    "on the idle presence",
+                    classes="field-label",
+                )
+            for index in range(BUTTON_MAX_COUNT):
+                slot = slots[index]
+                with Vertical(classes="card"):
+                    yield Label(f"Button {index + 1}", classes="card-title")
+                    yield Checkbox(
+                        "Enabled",
+                        value=bool(slot.get("enabled")),
+                        id=f"buttons-b{index}-enabled",
+                    )
+                    yield Label("Label (1–32 characters)", classes="field-label")
+                    yield Input(
+                        value=str(slot.get("label") or ""),
+                        max_length=BUTTON_LABEL_LIMIT,
+                        id=f"buttons-b{index}-label",
+                    )
+                    yield Label("URL (http:// or https://)", classes="field-label")
+                    yield Input(
+                        value=str(slot.get("url") or ""),
+                        max_length=BUTTON_URL_LIMIT,
+                        id=f"buttons-b{index}-url",
+                    )
+                    yield Static("", classes="button-status", id=f"buttons-b{index}-status")
+            with Horizontal(id="buttons-actions"):
+                yield Button("Save", id="buttons-save", variant="primary")
+                yield Button("Close", id="buttons-close")
+
+    def on_mount(self) -> None:
+        self._refresh_status()
+
+    # ------------------------------------------------------------ helpers
+    def _fill(self, cfg: dict) -> None:
+        try:
+            self.query_one("#buttons-enabled", Checkbox).value = bool(cfg.get("buttons_enabled"))
+            self.query_one("#buttons-on-music", Checkbox).value = bool(cfg.get("buttons_on_music"))
+            self.query_one("#buttons-on-idle", Checkbox).value = bool(cfg.get("buttons_on_idle"))
+            slots = list(cfg.get("buttons") or [])
+            for index in range(BUTTON_MAX_COUNT):
+                slot = slots[index] if index < len(slots) else dict(DEFAULT_BUTTON)
+                self.query_one(f"#buttons-b{index}-enabled", Checkbox).value = bool(slot.get("enabled"))
+                self.query_one(f"#buttons-b{index}-label", Input).value = str(slot.get("label") or "")
+                self.query_one(f"#buttons-b{index}-url", Input).value = str(slot.get("url") or "")
+        except Exception:
+            log.debug("could not fill the custom buttons form", exc_info=True)
+
+    def _slot_from_widgets(self, index: int) -> dict:
+        return {
+            "enabled": self.query_one(f"#buttons-b{index}-enabled", Checkbox).value,
+            "label": self.query_one(f"#buttons-b{index}-label", Input).value,
+            "url": self.query_one(f"#buttons-b{index}-url", Input).value,
+        }
+
+    def _collect(self) -> dict:
+        return {
+            "buttons_enabled": self.query_one("#buttons-enabled", Checkbox).value,
+            "buttons_on_music": self.query_one("#buttons-on-music", Checkbox).value,
+            "buttons_on_idle": self.query_one("#buttons-on-idle", Checkbox).value,
+            "buttons": [
+                self._slot_from_widgets(index) for index in range(BUTTON_MAX_COUNT)
+            ],
+        }
+
+    def _track_meta(self) -> dict | None:
+        try:
+            snap = self.ctx.state.snapshot()
+        except Exception:
+            return None
+        if not snap.get("title"):
+            return None
+        return {
+            "title": snap.get("title"),
+            "artist": snap.get("artist") or "",
+            "album": snap.get("album") or "",
+        }
+
+    def _refresh_status(self) -> None:
+        config = self._config()
+        path = str(getattr(config, "path", "")) if config is not None else ""
+        try:
+            enabled = self.query_one("#buttons-enabled", Checkbox).value
+            on_music = self.query_one("#buttons-on-music", Checkbox).value
+            on_idle = self.query_one("#buttons-on-idle", Checkbox).value
+        except Exception:
+            return
+        scopes = []
+        if on_music:
+            scopes.append("music")
+        if on_idle:
+            scopes.append("idle")
+        scope_text = " + ".join(scopes) if scopes else "no scope selected"
+        state_text = "enabled" if enabled else "disabled"
+        self.query_one("#buttons-sub", Static).update(
+            Text(f"{state_text} · {scope_text}  ·  {path}", style=FAINT)
+        )
+
+        meta = self._track_meta()
+        for index in range(BUTTON_MAX_COUNT):
+            slot = self._slot_from_widgets(index)
+            try:
+                if meta is None:
+                    # no track: show what the idle presence would send
+                    button, reason = resolve_button(slot, None, for_idle=True)
+                else:
+                    button, reason = resolve_button(slot, meta)
+            except Exception:
+                button, reason = None, "invalid"
+            if not slot.get("enabled"):
+                text, style = "off", FAINT
+            elif reason == "ok" and button is not None:
+                text = f"will show: {button['label']} → {_short_url(button['url'], 52)}"
+                style = OK if (on_music or on_idle) else WARN
+            elif reason == "needs a track":
+                text, style = "hidden while idle — needs a track", WARN
+            else:
+                text = {
+                    "missing label": "missing label",
+                    "missing URL": "missing URL",
+                    "URL must be http(s)": "URL must start with http:// or https://",
+                }.get(reason, reason)
+                style = WARN
+            try:
+                self.query_one(f"#buttons-b{index}-status", Static).update(
+                    Text(text, style=style)
+                )
+            except Exception:
+                return
+
+    def _notify_change(self) -> None:
+        callback = self.ctx.on_buttons_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            log.exception("custom buttons refresh callback failed")
+
+    # ------------------------------------------------------------ actions
+    def action_dismiss_screen(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        try:
+            config.set_buttons(self._collect())
+        except ValueError:
+            self.app.notify("could not save: invalid button values", severity="error")
+            return
+        self._fill(config.get())
+        self._refresh_status()
+        self._notify_change()
+        self.app.notify("custom buttons saved", timeout=3)
+
+    def on_input_changed(self, event) -> None:  # noqa: ANN001 - textual event
+        if (event.input.id or "").startswith("buttons-b"):
+            self._refresh_status()
+
+    def on_checkbox_changed(self, event) -> None:  # noqa: ANN001 - textual event
+        if (event.checkbox.id or "").startswith("buttons-"):
+            self._refresh_status()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id or ""
+        if button_id == "buttons-save":
+            self.action_save()
+        elif button_id == "buttons-close":
             self.dismiss(None)
 
 

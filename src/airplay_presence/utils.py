@@ -3,14 +3,27 @@ from __future__ import annotations
 import logging
 import time
 import unicodedata
-
-from .constants import FIELD_LIMIT
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from .constants import BUTTON_URL_LIMIT, FIELD_LIMIT
 
 log = logging.getLogger("airplay-presence")
 
 def clean_value(raw: str) -> str:
     return "".join(ch for ch in raw if unicodedata.category(ch) != "Cf").strip()
+
+
+def valid_button_url(url: str | None) -> bool:
+    """Discord only accepts http(s) button links with a real host."""
+    value = (url or "").strip()
+    if not value or len(value) > BUTTON_URL_LIMIT:
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def clip(value: str | None) -> str | None:

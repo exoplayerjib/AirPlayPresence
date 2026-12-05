@@ -4,6 +4,7 @@ import logging
 import queue
 import threading
 import time
+from urllib.parse import quote_plus
 
 from pypresence import ActivityType, Presence
 from pypresence.exceptions import (
@@ -11,10 +12,11 @@ from pypresence.exceptions import (
 )
 
 from .constants import (
-    ACTIVITY_TYPE_MAP, APPLE_MUSIC, APPLE_MUSIC_TEXT, CUSTOM_PREFIX, IDENTITY_KEYS,
-    RESUME_THROTTLE, SLOTS, STATUS_DISPLAY_MAP,
+    ACTIVITY_TYPE_MAP, APPLE_MUSIC, APPLE_MUSIC_TEXT, BUTTON_LABEL_LIMIT,
+    BUTTON_MAX_COUNT, BUTTON_TOKEN_KEYS, BUTTON_TOKEN_RE, CUSTOM_PREFIX,
+    IDENTITY_KEYS, RESUME_THROTTLE, SLOTS, STATUS_DISPLAY_MAP,
 )
-from .utils import clean_value, clip
+from .utils import clean_value, clip, valid_button_url
 
 
 log = logging.getLogger("airplay-presence")
@@ -267,11 +269,12 @@ class PresenceBridge:
                         timer = f", start={payload['start']} end={payload.get('end', '?')}"
                     log.debug(
                         "discord: sending %s: name=%r details=%r state=%r large_text=%r "
-                        "large_image=%s status_display=%s (activity=%r%s)",
+                        "large_image=%s status_display=%s buttons=%r (activity=%r%s)",
                         op,
                         payload.get("name"), payload.get("details"), payload.get("state"),
                         payload.get("large_text"), payload.get("large_image"),
-                        payload.get("status_display_type"), payload.get("activity_type"),
+                        payload.get("status_display_type"), payload.get("buttons"),
+                        payload.get("activity_type"),
                         timer,
                     )
                     self._rpc.update(**payload)
@@ -340,6 +343,83 @@ def slot_value(field: str | None, meta: dict) -> str | None:
     return value or None
 
 
+# ------------------------------------------------------------ custom buttons
+
+def _expand_tokens(template: str, meta: dict | None, url_encode: bool = False) -> str:
+    """Substitute {title}/{artist}/... tokens; unknown braces stay literal."""
+    if not template:
+        return ""
+
+    def replace(match) -> str:
+        name = match.group(1).strip().lower().replace(" ", "_")
+        key = BUTTON_TOKEN_KEYS.get(name)
+        if key is None:
+            return match.group(0)
+        value = str((meta or {}).get(key) or "")
+        return quote_plus(value) if url_encode else value
+
+    return BUTTON_TOKEN_RE.sub(replace, template)
+
+
+def _has_token(template: str) -> bool:
+    return any(
+        match.group(1).strip().lower().replace(" ", "_") in BUTTON_TOKEN_KEYS
+        for match in BUTTON_TOKEN_RE.finditer(template or "")
+    )
+
+
+def resolve_button(
+    slot: dict,
+    meta: dict | None,
+    for_idle: bool = False,
+) -> "tuple[dict | None, str]":
+    """Resolve one configured button to Discord's {label, url} form.
+
+    Returns (button, reason): button is None whenever the slot is off, needs a
+    track it does not have (custom presence), or fails Discord's limits, and
+    reason is a short human-readable status used by the editors.
+    """
+    if not isinstance(slot, dict) or not slot.get("enabled"):
+        return None, "off"
+    label = str(slot.get("label") or "")
+    url = str(slot.get("url") or "")
+    if not label.strip():
+        return None, "missing label"
+    if not url.strip():
+        return None, "missing URL"
+    if for_idle and (_has_token(label) or _has_token(url)):
+        # idle/paused has no track metadata to expand against
+        return None, "needs a track"
+    text = clean_value(_expand_tokens(label, meta))[:BUTTON_LABEL_LIMIT].strip()
+    if not text:
+        return None, "missing label"
+    link = _expand_tokens(url, meta, url_encode=True).strip()
+    if not valid_button_url(link):
+        return None, "URL must be http(s)"
+    return {"label": text, "url": link}, "ok"
+
+
+def resolve_buttons(
+    mapping: dict | None,
+    meta: dict | None,
+    for_idle: bool = False,
+) -> list[dict]:
+    """The buttons Discord should receive for this payload (possibly empty)."""
+    if not mapping or not mapping.get("buttons_enabled"):
+        return []
+    if for_idle:
+        if not mapping.get("buttons_on_idle"):
+            return []
+    elif not mapping.get("buttons_on_music"):
+        return []
+    out: list[dict] = []
+    for slot in (mapping.get("buttons") or [])[:BUTTON_MAX_COUNT]:
+        button, _reason = resolve_button(slot, meta, for_idle=for_idle)
+        if button is not None:
+            out.append(button)
+    return out[:BUTTON_MAX_COUNT]
+
+
 def build_payload(
     meta: dict,
     image_url: str | None,
@@ -368,15 +448,25 @@ def build_payload(
         payload["start"] = now - int(position)
         if duration > position:
             payload["end"] = now + int(duration - position)
+    buttons = resolve_buttons(mapping, meta)
+    if buttons:
+        payload["buttons"] = buttons
     return payload
 
 
-def build_idle_payload(idle: dict, image: str | None, idle_since: float | None) -> dict:
+def build_idle_payload(
+    idle: dict,
+    image: str | None,
+    idle_since: float | None,
+    mapping: dict | None = None,
+) -> dict:
     """Build the custom presence shown while idle, paused, or pre-tunnel.
 
     `image` is already resolved to the value Discord should receive (a URL,
     a Discord asset key, or the tunnel's local /idle-art link) — None omits
     the whole assets block so Discord never renders a grey "?" tile.
+    `mapping` is the presence config: its custom buttons are attached when
+    the idle scope is enabled (track placeholders are skipped there).
     """
     payload = {
         "activity_type": ACTIVITY_TYPE_MAP.get(
@@ -399,4 +489,7 @@ def build_idle_payload(idle: dict, image: str | None, idle_since: float | None) 
     payload["status_display_type"] = STATUS_DISPLAY_MAP[display]
     if idle.get("show_timer") and idle_since is not None:
         payload["start"] = int(idle_since)
+    buttons = resolve_buttons(mapping, None, for_idle=True)
+    if buttons:
+        payload["buttons"] = buttons
     return payload

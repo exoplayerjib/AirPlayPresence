@@ -31,7 +31,7 @@ PROGRESS_RE = re.compile(
 )
 IDENTITY_KEYS = (
     "name", "details", "state", "large_image", "large_text",
-    "status_display_type", "activity_type",
+    "status_display_type", "activity_type", "buttons",
 )
 SLOTS = ("name", "details", "state", "large_text")
 SOURCE_FIELDS = ("title", "artist", "album", "album artist", "genre")
@@ -44,6 +44,7 @@ STATUS_DISPLAY_MAP = {
     "details": StatusDisplayType.DETAILS,
     "state": StatusDisplayType.STATE,
 }
+DEFAULT_BUTTON = {"enabled": False, "label": "", "url": ""}
 DEFAULT_CONFIG = {
     "name": APPLE_MUSIC,
     "details": "title",
@@ -53,7 +54,25 @@ DEFAULT_CONFIG = {
     "status_rotation": False,
     "status_rotation_order": ["name", "details", "state"],
     "status_rotation_interval": 30,
+    "buttons_enabled": False,
+    "buttons_on_music": True,
+    "buttons_on_idle": True,
+    "buttons": [dict(DEFAULT_BUTTON), dict(DEFAULT_BUTTON)],
 }
+# Discord Rich Presence allows at most two buttons; each label is 1-32 chars
+# and each URL must be http(s) and at most 512 chars.
+BUTTON_MAX_COUNT = 2
+BUTTON_LABEL_LIMIT = 32
+BUTTON_URL_LIMIT = 512
+# tokens expanded inside button labels/URLs, mapped to metadata keys
+BUTTON_TOKEN_KEYS = {
+    "title": "title",
+    "artist": "artist",
+    "album": "album",
+    "album_artist": "album artist",
+    "genre": "genre",
+}
+BUTTON_TOKEN_RE = re.compile(r"\{([a-z_ ]+)\}", re.IGNORECASE)
 ROTATION_MIN_INTERVAL = 10
 ROTATION_MAX_INTERVAL = 600
 IDLE_CONFIG_FILENAME = "idle-presence.conf"

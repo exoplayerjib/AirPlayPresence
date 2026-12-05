@@ -118,6 +118,24 @@ h1{font-size:1.3rem;margin:18px 0 4px;overflow-wrap:anywhere}
     <button id="idle-reload" class="secondary">Reload from file</button>
   </div>
 </details>
+<details class="settings" id="buttons-settings">
+  <summary>Custom buttons (music &amp; custom presence)</summary>
+  <div class="row"><span>Show custom buttons</span><input type="checkbox" id="buttons-enabled"></div>
+  <div class="row"><span>On the active music presence</span><input type="checkbox" id="buttons-on-music"></div>
+  <div class="row"><span>On the custom idle / paused presence</span><input type="checkbox" id="buttons-on-idle"></div>
+  <div class="line-row"><span>Placeholders: {title} {artist} {album} {album_artist} {genre} (URL-encoded in links)</span></div>
+  <div class="row"><span>Button 1 enabled</span><input type="checkbox" id="buttons-b0-enabled"></div>
+  <div class="line-row"><span>Button 1 — label (1–32 characters)</span><input type="text" id="buttons-b0-label" maxlength="32"></div>
+  <div class="line-row"><span>Button 1 — URL (http:// or https://)</span><input type="text" id="buttons-b0-url" maxlength="512"></div>
+  <div class="row"><span>Button 2 enabled</span><input type="checkbox" id="buttons-b1-enabled"></div>
+  <div class="line-row"><span>Button 2 — label (1–32 characters)</span><input type="text" id="buttons-b1-label" maxlength="32"></div>
+  <div class="line-row"><span>Button 2 — URL (http:// or https://)</span><input type="text" id="buttons-b1-url" maxlength="512"></div>
+  <div class="row"><span id="buttons-status"></span></div>
+  <div class="row"><span id="buttons-path" class="idle-path"></span></div>
+  <div class="actions">
+    <button id="buttons-save">Save</button>
+  </div>
+</details>
 <script>
 const el = id => document.getElementById(id);
 const fmt = t => { t = Math.max(0, Math.floor(t)); return Math.floor(t/60) + ":" + String(t%60).padStart(2,"0"); };
@@ -380,6 +398,87 @@ async function idleSave() {
 el("idle-save").addEventListener("click", idleSave);
 el("idle-reload").addEventListener("click", idleLoad);
 idleLoad();
+
+// ---- custom buttons (music & custom presence) ----
+const BUTTON_COUNT = 2;
+function buttonsCfgFromUi() {
+  const slots = [];
+  for (let i = 0; i < BUTTON_COUNT; i++) {
+    slots.push({
+      enabled: el("buttons-b" + i + "-enabled").checked,
+      label: el("buttons-b" + i + "-label").value,
+      url: el("buttons-b" + i + "-url").value,
+    });
+  }
+  return {
+    buttons_enabled: el("buttons-enabled").checked,
+    buttons_on_music: el("buttons-on-music").checked,
+    buttons_on_idle: el("buttons-on-idle").checked,
+    buttons: slots,
+  };
+}
+function buttonsFill(data) {
+  el("buttons-enabled").checked = !!(data && data.enabled);
+  el("buttons-on-music").checked = !!(data && data.on_music);
+  el("buttons-on-idle").checked = !!(data && data.on_idle);
+  const slots = (data && data.buttons) || [];
+  for (let i = 0; i < BUTTON_COUNT; i++) {
+    const slot = slots[i] || {};
+    el("buttons-b" + i + "-enabled").checked = !!slot.enabled;
+    el("buttons-b" + i + "-label").value = slot.label || "";
+    el("buttons-b" + i + "-url").value = slot.url || "";
+  }
+  el("buttons-path").textContent = data && data.path ? "File: " + data.path : "";
+  buttonsValidate();
+}
+function buttonsValidate() {
+  const status = el("buttons-status");
+  const cfg = buttonsCfgFromUi();
+  if (!cfg.buttons_enabled) { status.textContent = "disabled"; return; }
+  if (!cfg.buttons_on_music && !cfg.buttons_on_idle) {
+    status.textContent = "no presence selected — buttons stay hidden";
+    return;
+  }
+  const problems = [];
+  cfg.buttons.forEach((b, i) => {
+    if (!b.enabled) return;
+    const label = b.label.trim();
+    const url = b.url.trim();
+    if (!label) problems.push("button " + (i + 1) + ": missing label");
+    else if (label.length > 32) problems.push("button " + (i + 1) + ": label too long");
+    if (!url) problems.push("button " + (i + 1) + ": missing URL");
+    else if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+      problems.push("button " + (i + 1) + ": URL must be http(s)");
+    }
+  });
+  status.textContent = problems.length ? problems.join(" · ") : "ready";
+}
+async function buttonsLoad() {
+  try {
+    const r = await fetch("/buttons");
+    if (r.ok) buttonsFill(await r.json());
+  } catch (e) {}
+}
+async function buttonsSave() {
+  try {
+    const r = await fetch("/buttons", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(buttonsCfgFromUi()),
+    });
+    if (!r.ok) { el("buttons-status").textContent = "save failed"; return; }
+    buttonsFill(await r.json());
+    el("buttons-status").textContent = "saved";
+  } catch (e) { el("buttons-status").textContent = "save failed"; }
+}
+for (const id of ["buttons-enabled", "buttons-on-music", "buttons-on-idle",
+                  "buttons-b0-enabled", "buttons-b0-label", "buttons-b0-url",
+                  "buttons-b1-enabled", "buttons-b1-label", "buttons-b1-url"]) {
+  el(id).addEventListener("input", buttonsValidate);
+  el(id).addEventListener("change", buttonsValidate);
+}
+el("buttons-save").addEventListener("click", buttonsSave);
+buttonsLoad();
 </script>
 </body>
 </html>
@@ -404,6 +503,7 @@ class WebUIManager:
         no_browser: bool = False,
         idle_config: "IdlePresenceConfig | None" = None,
         on_idle_change=None,
+        on_buttons_change=None,
         tunnel=None,
     ) -> None:
         self.port = port
@@ -416,6 +516,7 @@ class WebUIManager:
         self._on_config_change = on_config_change
         self._idle_config = idle_config
         self._on_idle_change = on_idle_change
+        self._on_buttons_change = on_buttons_change
         self._tunnel = tunnel
         self._server: ThreadingHTTPServer | None = None
         self._lock = threading.Lock()
@@ -465,6 +566,7 @@ class WebUIManager:
                 errors=errors,
                 idle_config=self._idle_config,
                 on_idle_change=self._on_idle_change,
+                on_buttons_change=self._on_buttons_change,
                 tunnel=self._tunnel,
             )
             if server is None:
@@ -532,6 +634,7 @@ def make_ui_server(
     errors: "list[str] | None" = None,
     idle_config: "IdlePresenceConfig | None" = None,
     on_idle_change=None,
+    on_buttons_change=None,
     tunnel=None,
 ) -> ThreadingHTTPServer | None:
     def art_stamp() -> str:
@@ -561,6 +664,16 @@ def make_ui_server(
             "image_kind": kind,
             "image_valid": bool(path is not None and local_idle_image_ok(path)),
             "tunnel_ready": bool(tunnel is not None and tunnel.ready),
+        }
+
+    def buttons_snapshot() -> dict:
+        values = config.get()
+        return {
+            "enabled": bool(values.get("buttons_enabled")),
+            "on_music": bool(values.get("buttons_on_music")),
+            "on_idle": bool(values.get("buttons_on_idle")),
+            "buttons": list(values.get("buttons") or []),
+            "path": str(config.path),
         }
 
     class Handler(BaseHTTPRequestHandler):
@@ -601,6 +714,9 @@ def make_ui_server(
             elif route == "/idle-config":
                 body = json.dumps(idle_snapshot()).encode()
                 self._send(200, "application/json", body)
+            elif route == "/buttons":
+                body = json.dumps(buttons_snapshot()).encode()
+                self._send(200, "application/json", body)
             elif route == "/idle-art":
                 image = None
                 if idle_config is not None:
@@ -616,7 +732,7 @@ def make_ui_server(
 
         def do_POST(self) -> None:
             route = self.path.split("?", 1)[0]
-            if route not in ("/config", "/idle-config"):
+            if route not in ("/config", "/idle-config", "/buttons"):
                 self.send_error(404)
                 return
             try:
@@ -641,6 +757,18 @@ def make_ui_server(
                     on_idle_change()
                 self._send(
                     200, "application/json", json.dumps(idle_snapshot()).encode()
+                )
+                return
+            if route == "/buttons":
+                try:
+                    config.set_buttons(data)
+                except ValueError:
+                    self._send(400, "application/json", b'{"error": "invalid fields"}')
+                    return
+                if on_buttons_change is not None:
+                    on_buttons_change()
+                self._send(
+                    200, "application/json", json.dumps(buttons_snapshot()).encode()
                 )
                 return
             mapping: dict[str, str] = {}

@@ -210,6 +210,7 @@ def main() -> int:
         no_browser=args.no_browser,
         idle_config=idle_config,
         on_idle_change=lambda: jobs.put("idle-refresh"),
+        on_buttons_change=lambda: jobs.put("buttons-refresh"),
         tunnel=tunnel,
     )
 
@@ -324,8 +325,10 @@ def main() -> int:
                     uxplay=(proc, uxplay_dead) if proc is not None else None,
                     config_path=config_path,
                     cover_path=image_path,
+                    config=config,
                     idle_config=idle_config,
                     on_idle_change=lambda: jobs.put("idle-refresh"),
+                    on_buttons_change=lambda: jobs.put("buttons-refresh"),
                     stop_event=stop_event,
                     activate_discord=activate_discord,
                     on_tick=check_uxplay_alive,

@@ -12,6 +12,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **Discord Rich Presence** — "Listening to Apple Music" with cover art and a live elapsed / remaining timer.
 - **Editable presence lines** — choose what goes on each of the four Discord lines (title / artist / album / album artist / genre / fixed text) and what the member-list badge shows, right from the web UI. Saved across restarts.
 - **Custom presence when idle** — your own activity (four text lines, image, activity type, optional timer) shown while nothing is playing, while playback is paused, and while a track waits for the cover-art tunnel. Edit it in `~/.config/airplay-presence/idle-presence.conf`, the TUI (`I`) or the web UI; it is off until you enable it.
+- **Custom Discord buttons** — up to two Rich Presence buttons with their own label and link, shown on the live music presence, the custom idle presence, or both. Labels and URLs can embed `{title}`/`{artist}`/`{album}`/`{album_artist}`/`{genre}`; edit them in the TUI (`B`) or the web UI, saved in `config.json`.
 - **Cover art pipeline** — your local cover file is served to Discord through a Cloudflare quick tunnel by default, so Discord fetches the actual artwork from your stream without exposing your IP or uploading it to an image host. Only the art endpoint is public; the web UI and its config stay localhost-only. Optional iTunes and Deezer lookups cover tracks with no usable local file.
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
@@ -138,6 +139,7 @@ In a terminal the app opens a Textual dashboard instead of the plain log. It ref
 - **Logs (L)** — a real log pane: `↑/↓/PgUp/PgDn` and the mouse wheel scroll, `g`/`G` jump to top/follow the tail, clicking or dragging selects text, `Y` copies the visible log, `y` copies the selection, and the level button cycles `All → Info+ → Warn+ → Errors`. `/` filters by text, `F` toggles split/fullscreen, `Clear` empties the view (the `--log` file is untouched). An unread count appears on the Logs button while trouble lines pile up.
 - **Art cache (C)** — a hidden submenu with the local cover file diagnostics, the tunnel state/URL (copyable) and every cached track, its source, age, TTL and whether the entry is still valid.
 - **Custom presence (I)** — edit the idle/paused/pre-tunnel activity: enable it, pick the activity type, fill the four lines, set an image (URL, Discord asset key, or local file), choose the member-list line and the optional elapsed timer. `Ctrl+S` saves, `Reload` re-reads the file from disk, and the same settings are in the web UI.
+- **Custom buttons (B)** — enable up to two Discord buttons, choose whether they show on the music presence and/or the custom idle presence, and give each a label (1–32 characters) and an `http(s)` link. The form previews the resolved label/link against the current track; `Ctrl+S` saves.
 - **Web UI (W / X)** — starts the local page and opens it in your browser; `X` stops the server again.
 - **Q** quits cleanly. Everything in the footer and toolbars is mouse-clickable.
 
@@ -154,6 +156,15 @@ The page at `http://127.0.0.1:8080` (press **W** in the terminal UI, or launch w
 - **Rotate member-list line** — cycle that line through the presets while you listen: drag the lines into the rotation order, untick any line to leave it out, pick the interval, and a green "showing" badge marks the line Discord is displaying right now. Turn the rotation off to pin the line with the selector above.
 
 Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
+
+### Custom buttons
+
+The web UI's **"Custom buttons"** panel (same settings as **B** in the terminal UI) adds up to two Rich Presence buttons to `config.json`:
+
+- `buttons_enabled` — master switch; nothing is sent while it is off.
+- `buttons_on_music` / `buttons_on_idle` — show the buttons on the active music presence, on the custom idle/paused presence, or both.
+- `buttons` — two `{enabled, label, url}` slots. Discord accepts at most two buttons, a label of 1–32 characters and an `http(s)` link.
+- Labels and URLs may embed `{title}`, `{artist}`, `{album}`, `{album_artist}` and `{genre}`; values are URL-encoded inside links. Buttons that need a track stay hidden on the idle presence (there is no track to fill in), while static buttons still show.
 
 ### Custom presence (idle / paused / pre-tunnel)
 
