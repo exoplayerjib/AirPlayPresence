@@ -320,6 +320,36 @@ class LogView(RichLog):
     nothing. The rendered strips hold the actual lines, so extract from those.
     """
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # width the current strips were rendered at; 0 until the pane is shown
+        self.render_width = 0
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - textual event
+        super().on_resize(event)
+        # RichLog renders each written line at the width it has *at write
+        # time* and never re-renders. Opening the pane (or resizing the
+        # terminal) therefore has to rebuild the existing strips, or they stay
+        # wrapped at the old width — the closed pane has width 1, which is how
+        # reopening used to turn every line into one character per row.
+        try:
+            width = self.scrollable_content_region.width
+        except Exception:
+            return
+        if width <= 1 or width == self.render_width:
+            return
+        self.render_width = width
+        app = getattr(self, "app", None)
+        if app is None or getattr(app, "log_mode", "closed") == "closed":
+            return
+        try:
+            # existing strips were rendered at the old width: force a rebuild
+            app._log_dirty = True
+            app._filter_due = 0.0
+            app.call_after_refresh(app._refresh_log)
+        except Exception:
+            pass
+
     def get_selection(self, selection) -> "tuple[str, str] | None":
         lines = self.lines
         if not lines:
@@ -1314,7 +1344,9 @@ class AirPlayPresenceApp(App[None]):
             self._seen_trouble = self.ctx.ring.trouble_total()
             self._log_dirty = True
             self._filter_due = 0.0
-            self._refresh_log()
+            # the pane was just taken out of display:none — wait for Textual's
+            # layout pass so the rebuild renders at the real pane width
+            self.call_after_refresh(self._refresh_log)
         self._buttons_sig = None
         self._sync_log_buttons()
         self._refresh_actions()
@@ -1402,12 +1434,30 @@ class AirPlayPresenceApp(App[None]):
         """Lines the current level/search filter would show, newest last."""
         return [line for line in self._log_lines if self._line_matches(line)]
 
+    def _log_ready(self, view: "RichLog | None" = None) -> bool:
+        """True when the log pane has a real width to render into.
+
+        A hidden pane reports width 0/1; writing then would wrap every line to
+        the RichLog `min_width` (1 cell) — the one-character-per-row bug.
+        """
+        try:
+            view = view if view is not None else self.query_one("#log-view", RichLog)
+            return view.scrollable_content_region.width > 1
+        except Exception:
+            return False
+
     def _rebuild_log(self) -> None:
         """Re-emit the whole ring under the current filter (filter/wrap change)."""
         self._log_dirty = False
         try:
             view = self.query_one("#log-view", RichLog)
         except Exception:
+            return
+        if not self._log_ready(view):
+            # pane just opened/closed: Textual has not laid it out yet. Keep
+            # the rebuild pending; LogView.on_resize (or the next tick once the
+            # width is real) calls us again.
+            self._log_dirty = True
             return
         try:
             # rebuild from the ring: it may hold lines trimmed from our mirror
@@ -1417,6 +1467,7 @@ class AirPlayPresenceApp(App[None]):
             view.clear()
             for line in self._log_lines:
                 self._write_line(view, line)
+            view.render_width = view.scrollable_content_region.width
         except Exception:
             log.exception("could not rebuild the log view")
             return
@@ -1426,7 +1477,7 @@ class AirPlayPresenceApp(App[None]):
 
     def _refresh_log(self) -> None:
         ring = self.ctx.ring
-        visible = self.log_mode != "closed"
+        visible = self.log_mode != "closed" and self._log_ready()
         if not visible:
             new = ring.since(self._log_seq)
             if new:
