@@ -9,7 +9,7 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 
 from .artwork import (
-    ArtworkResolver, ArtWorker, ImageUrlNonce, idle_image_target, local_idle_image_ok,
+    ArtworkResolver, ArtWorker, ImageUrlNonce, idle_image_target, local_idle_image_tag,
 )
 from .config import IdlePresenceConfig, PresenceConfig
 from .constants import (
@@ -128,8 +128,10 @@ def run_worker(
         if kind == "local" and path is not None:
             # local files ride the same tunnel as cover art; nothing is
             # served before the endpoint is actually reachable
-            if tunnel.ready and tunnel.url and local_idle_image_ok(path):
-                return idle_image_nonce.url_for(f"{tunnel.url}{IDLE_ART_ROUTE}")
+            if tunnel.ready and tunnel.url:
+                tag = local_idle_image_tag(path)
+                if tag is not None:
+                    return idle_image_nonce.url_for(f"{tunnel.url}{IDLE_ART_ROUTE}?h={tag}")
         return None
 
     def publish_idle(reason: str, force: bool = False, throttle: float | None = RESUME_THROTTLE) -> None:
@@ -180,17 +182,22 @@ def run_worker(
             progress_snap = progress.snapshot()
             timer_pending = progress_snap is None
             pending_prior = None
-        # art never blocks the publish: serve a cached link if we have one,
-        # otherwise send without art and let the art thread resolve async —
-        # its result arrives as an ("art", key, url) job
+        # the payload's art (or its absence) reflects this endpoint generation
+        last_tunnel_gen = artwork.tunnel_generation
+        if changed:
+            artwork.begin_track()
+        # art never blocks the publish: serve a cached link, otherwise take a
+        # single non-blocking local read (so an already-updated -ca file ships
+        # on the first send without flashing image-less); misses still go to
+        # the art thread and arrive as an ("art", key, url) job
         image_url = artwork.cached_url(meta)
+        if image_url is None:
+            image_url = artwork.try_local_url(meta)
         if image_url is None:
             art_worker.request(meta)
         state.set_now_playing(meta, image_url)
         current_meta = meta
         current_image = image_url
-        # the payload's art (or its absence) reflects this endpoint generation
-        last_tunnel_gen = artwork.tunnel_generation
         if mpris is not None:
             mpris.publish(meta, image_url, paused=False)
         mapping = config.get()

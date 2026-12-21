@@ -28,7 +28,7 @@ log = logging.getLogger("airplay-presence")
 def valid_art_bytes(data: bytes) -> bool:
     return len(data) >= MIN_ART_BYTES and data[:2] == b"\xff\xd8" and b"\xff\xd9" in data[-4:]
 
-_IDLE_IMAGE_CACHE: dict[str, tuple[tuple[int, int], bool]] = {}
+_IDLE_IMAGE_CACHE: dict[str, tuple[tuple[int, int, int], bool, str | None]] = {}
 _IDLE_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
@@ -80,16 +80,22 @@ def read_idle_image(value: str | None, base_dir: Path | None = None) -> tuple[by
     return (data, mime) if mime else None
 
 
-def local_idle_image_ok(path: Path) -> bool:
-    """Cheap, stamp-cached validity check for the worker's heartbeat path."""
+def local_idle_image_tag(path: Path) -> str | None:
+    """Stamp-cached validity check returning a short opaque content tag.
+
+    The tag hashes (resolved path, inode, size, mtime_ns) so swapping or
+    editing the local idle image changes the tunnel URL without exposing
+    the local path; invalid or missing files return None.
+    """
     try:
         stat = path.stat()
     except OSError:
-        return False
-    stamp = (stat.st_size, stat.st_mtime_ns)
-    cached = _IDLE_IMAGE_CACHE.get(str(path))
+        return None
+    stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    key = str(path)
+    cached = _IDLE_IMAGE_CACHE.get(key)
     if cached is not None and cached[0] == stamp:
-        return cached[1]
+        return cached[2] if cached[1] else None
     ok = False
     if 0 < stat.st_size <= IDLE_IMAGE_MAX_BYTES:
         try:
@@ -97,8 +103,21 @@ def local_idle_image_ok(path: Path) -> bool:
                 ok = detect_image_mime(handle.read(16)) is not None
         except OSError:
             ok = False
-    _IDLE_IMAGE_CACHE[str(path)] = (stamp, ok)
-    return ok
+    tag: str | None = None
+    if ok:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = key
+        raw = f"{resolved}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode()
+        tag = hashlib.sha256(raw).hexdigest()[:12]
+    _IDLE_IMAGE_CACHE[key] = (stamp, ok, tag)
+    return tag
+
+
+def local_idle_image_ok(path: Path) -> bool:
+    """Cheap, stamp-cached validity check for the worker's heartbeat path."""
+    return local_idle_image_tag(path) is not None
 
 _image_nonce = itertools.count(1)
 
@@ -151,9 +170,16 @@ def read_valid_art(path: Path, accept=None) -> bytes | None:
     return data if accept is None or accept(data) else None
 
 
-def wait_valid_art(path: Path, timeout: float = ART_SETTLE_TIMEOUT, accept=None) -> bytes | None:
+def wait_valid_art(
+    path: Path,
+    timeout: float = ART_SETTLE_TIMEOUT,
+    accept=None,
+    abort=None,
+) -> bytes | None:
     deadline = time.monotonic() + timeout
     while True:
+        if abort is not None and abort():
+            return None
         data = read_valid_art(path, accept)
         if data is not None:
             return data
@@ -166,7 +192,10 @@ class LocalArtSource:
     """Resolves the local -ca cover file into a public URL via the tunnel.
 
     No upload ever happens: Discord fetches the exact bytes uxplay wrote,
-    through Cloudflare. Failures are always "no-file" class (tunnel not
+    through Cloudflare. Each URL carries a short SHA-256 content tag
+    (`/art?h=<digest12>`) so ImageUrlNonce keeps the same nonce across
+    heartbeats and same-album tracks, yet mints a fresh one immediately when
+    the cover bytes change. Failures are always "no-file" class (tunnel not
     ready / file absent/placeholder/stale) — the next heartbeat retries,
     there is no server to rate-limit us."""
 
@@ -177,36 +206,96 @@ class LocalArtSource:
         # for: uxplay leaves the previous track's cover in place until the new
         # one arrives, and that stale image must not serve the new track
         self._owners: dict[str, str] = {}
+        self._current_digest: str | None = None
+        self._active_seq = 0
         self._lock = threading.Lock()
         self.last_failure_kind: str | None = None
 
-    def _accepts(self, data: bytes, owner: str) -> bool:
+    @property
+    def current_digest(self) -> str | None:
+        """SHA-256 digest of the last accepted local cover file, if any."""
         with self._lock:
-            known = self._owners.get(hashlib.sha256(data).hexdigest())
+            return self._current_digest
+
+    @property
+    def active_seq(self) -> int:
+        with self._lock:
+            return self._active_seq
+
+    def begin_track(self) -> int:
+        """Advance the track sequence so superseded art polls stop claiming."""
+        with self._lock:
+            self._active_seq += 1
+            return self._active_seq
+
+    def is_stale(self, seq: int) -> bool:
+        with self._lock:
+            return seq != self._active_seq
+
+    def clear_current(self, seq: int | None = None) -> None:
+        """Forget the current local digest (e.g. when an external cover wins)."""
+        with self._lock:
+            if seq is not None and seq != self._active_seq:
+                return
+            self._current_digest = None
+
+    def _accepts(self, data: bytes, owner: str) -> bool:
+        digest = hashlib.sha256(data).hexdigest()
+        with self._lock:
+            known = self._owners.get(digest)
         return known is None or known == owner
 
-    def url_for(self, wait: bool = True, owner: str | None = None) -> str | None:
-        url = self.tunnel.url
+    def _claim(self, data: bytes, owner: str | None, seq: int | None) -> str | None:
+        digest = hashlib.sha256(data).hexdigest()
+        with self._lock:
+            if seq is not None and seq != self._active_seq:
+                return None
+            if owner is not None:
+                known = self._owners.get(digest)
+                if known is not None and known != owner:
+                    return None
+                self._owners.setdefault(digest, owner)
+            self._current_digest = digest
+        return digest
+
+    def url_and_digest(
+        self,
+        wait: bool = True,
+        owner: str | None = None,
+        seq: int | None = None,
+    ) -> tuple[str, str, int] | None:
         if not self.tunnel.enabled:
             self.last_failure_kind = "disabled"
             return None
+        gen = self.tunnel.generation
+        url = self.tunnel.url
         if url is None:
             self.last_failure_kind = "no-file"
             return None
+        abort = None if seq is None else (lambda: self.is_stale(seq))
         accept = None if owner is None else (lambda data: self._accepts(data, owner))
         data = (
-            wait_valid_art(self._image_path, accept=accept)
+            wait_valid_art(self._image_path, accept=accept, abort=abort)
             if wait
             else read_valid_art(self._image_path, accept=accept)
         )
         if data is None:
             self.last_failure_kind = "no-file"
             return None
-        if owner is not None:
-            with self._lock:
-                self._owners.setdefault(hashlib.sha256(data).hexdigest(), owner)
+        digest = self._claim(data, owner, seq)
+        if digest is None:
+            self.last_failure_kind = "no-file"
+            return None
+        if self.tunnel.generation != gen:
+            # endpoint changed while reading/polling: let the caller retry
+            self.last_failure_kind = "no-file"
+            return None
         self.last_failure_kind = None
-        return f"{url}/art"
+        return f"{url}/art?h={digest[:12]}", digest, gen
+
+    def url_for(self, wait: bool = True, owner: str | None = None) -> str | None:
+        resolved = self.url_and_digest(wait=wait, owner=owner)
+        return resolved[0] if resolved is not None else None
 
 
 def norm_text(value: str) -> str:
@@ -286,8 +375,10 @@ class ArtworkResolver:
 
     The only failure kind is "no-file" (tunnel not ready, or the cover
     file is absent/empty/placeholder/stale): the next heartbeat retries.
-    Cached URLs carry the tunnel generation, so a cloudflared restart
-    invalidates them instead of leaving Discord with a dead tunnel host.
+    Cached URLs carry the tunnel generation and (for local tunnel art) the
+    accepted file's SHA-256 digest, so a cloudflared restart invalidates dead
+    tunnel hosts and replaying an earlier track waits for -ca to hold that
+    track's cover instead of serving whatever is currently on disk.
     """
 
     def __init__(
@@ -299,9 +390,13 @@ class ArtworkResolver:
         self.local = local
         self.itunes = itunes
         self.deezer = deezer
-        self._cache: dict[tuple[str, str], tuple[str, float, int]] = {}
+        self._cache: dict[tuple[str, str], tuple[str, float, int, str | None]] = {}
         self._lock = threading.Lock()
         self.last_failure_kind: str | None = None
+
+    def begin_track(self) -> int:
+        """Advance the active-track sequence so stale art polls abort."""
+        return self.local.begin_track()
 
     def _cached(self, key: tuple[str, str], now: float) -> str | None:
         with self._lock:
@@ -310,6 +405,7 @@ class ArtworkResolver:
             cached
             and now - cached[1] < ART_TTL
             and cached[2] == self.local.tunnel.generation
+            and (cached[3] is None or cached[3] == self.local.current_digest)
         ):
             return cached[0]
         return None
@@ -320,6 +416,27 @@ class ArtworkResolver:
         key = (meta.get("title") or "", meta.get("artist") or "")
         return self._cached(key, time.monotonic())
 
+    def try_local_url(self, meta: dict) -> str | None:
+        """Single non-blocking local-art read for track transitions.
+
+        Avoids flashing large_image=None when -ca is already updated on disk
+        by the time the debounced metadata job runs. Heartbeats stay strictly
+        on cached_url() (zero disk I/O).
+        """
+        title = meta.get("title") or ""
+        artist = meta.get("artist") or ""
+        key = (title, artist)
+        owner = (meta.get("album") or title).strip().lower()
+        seq = self.local.active_seq
+        resolved = self.local.url_and_digest(wait=False, owner=owner, seq=seq)
+        if resolved is None:
+            return None
+        url, digest, gen = resolved
+        with self._lock:
+            self._cache[key] = (url, time.monotonic(), gen, digest)
+        self.last_failure_kind = None
+        return url
+
     @property
     def tunnel_generation(self) -> int:
         """Current tunnel endpoint generation: bumped on every public-URL
@@ -328,7 +445,13 @@ class ArtworkResolver:
         immediately instead of waiting for the next heartbeat."""
         return self.local.tunnel.generation
 
-    def url_for(self, meta: dict, image_path: Path, wait: bool = True) -> str | None:
+    def url_for(
+        self,
+        meta: dict,
+        image_path: Path,
+        wait: bool = True,
+        seq: int | None = None,
+    ) -> str | None:
         title = meta.get("title") or ""
         artist = meta.get("artist") or ""
         key = (title, artist)
@@ -337,18 +460,34 @@ class ArtworkResolver:
         if cached:
             self.last_failure_kind = None
             return cached
+        if seq is not None and self.local.is_stale(seq):
+            return None
         # uxplay keeps the previous track's cover in the -ca file until the
         # new one arrives; a cover first accepted for another album is stale
         # and must not be served under this track
         owner = (meta.get("album") or title).strip().lower()
-        url = self.local.url_for(wait=wait, owner=owner)
+        resolved = self.local.url_and_digest(wait=wait, owner=owner, seq=seq)
+        local_digest: str | None = None
+        gen = self.local.tunnel.generation
+        url: str | None = None
+        if resolved is not None:
+            url, local_digest, gen = resolved
+        if seq is not None and self.local.is_stale(seq):
+            return None
         if not url and self.itunes:
             url = self._lookup_itunes(title, artist)
         if not url and self.deezer is not None:
             url = self.deezer.lookup(title, artist)
+        if seq is not None and self.local.is_stale(seq):
+            return None
         if url:
+            if local_digest is None:
+                # external cover won: -ca may receive this track's art later
+                # without LocalArtSource reading it, so don't trust an older
+                # digest as still representing the file on disk
+                self.local.clear_current(seq=seq)
             with self._lock:
-                self._cache[key] = (url, time.monotonic(), self.local.tunnel.generation)
+                self._cache[key] = (url, time.monotonic(), gen, local_digest)
             self.last_failure_kind = None
             return url
         self.last_failure_kind = self.local.last_failure_kind or "no-file"
@@ -357,7 +496,7 @@ class ArtworkResolver:
     def cache_info(self) -> list[tuple[str, float]]:
         now = time.monotonic()
         with self._lock:
-            return [(f"{k[0][:20]}|{k[1][:20]}", now - t) for k, (_, t, _) in self._cache.items()]
+            return [(f"{k[0][:20]}|{k[1][:20]}", now - t) for k, (_, t, _, _) in self._cache.items()]
 
     def source_of(self, url: str | None) -> str:
         """Human label for an art URL (used by the TUI cache submenu)."""
@@ -377,11 +516,13 @@ class ArtworkResolver:
         """Structured cache snapshot for the TUI's hidden art-cache submenu."""
         now = time.monotonic()
         generation = self.local.tunnel.generation
+        current_digest = self.local.current_digest
         with self._lock:
             items = list(self._cache.items())
         rows: list[dict] = []
-        for (title, artist), (url, cached_at, cached_gen) in items:
+        for (title, artist), (url, cached_at, cached_gen, local_digest) in items:
             age = now - cached_at
+            digest_ok = local_digest is None or local_digest == current_digest
             rows.append(
                 {
                     "title": title or "-",
@@ -391,7 +532,7 @@ class ArtworkResolver:
                     "age": max(0.0, age),
                     "ttl_left": max(0.0, ART_TTL - age),
                     "generation": cached_gen,
-                    "current": cached_gen == generation and age < ART_TTL,
+                    "current": cached_gen == generation and age < ART_TTL and digest_ok,
                 }
             )
         rows.sort(key=lambda row: row["age"])
@@ -450,11 +591,11 @@ class ArtWorker:
         self._image_path = image_path
         self._submit = submit
         self._stop_event = stop_event
-        self._requests: "queue.Queue[dict]" = queue.Queue()
+        self._requests: "queue.Queue[tuple[dict, int]]" = queue.Queue()
         self._thread: threading.Thread | None = None
 
     def request(self, meta: dict) -> None:
-        self._requests.put(dict(meta))
+        self._requests.put((dict(meta), self._resolver.local.active_seq))
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="artwork", daemon=True)
@@ -467,18 +608,22 @@ class ArtWorker:
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                meta = self._requests.get(timeout=0.5)
+                meta, seq = self._requests.get(timeout=0.5)
             except queue.Empty:
                 continue
             # drain to the newest request: only the latest track matters
             while True:
                 try:
-                    meta = self._requests.get_nowait()
+                    meta, seq = self._requests.get_nowait()
                 except queue.Empty:
                     break
+            if self._resolver.local.is_stale(seq):
+                continue
             try:
-                url = self._resolver.url_for(meta, self._image_path, wait=True)
+                url = self._resolver.url_for(meta, self._image_path, wait=True, seq=seq)
             except Exception:
                 log.exception("artwork resolution failed")
                 url = None
+            if self._resolver.local.is_stale(seq):
+                continue
             self._submit(("art", (meta.get("title") or "", meta.get("artist") or ""), url))
