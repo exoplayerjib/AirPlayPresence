@@ -109,6 +109,38 @@ def fresh_image_url(url: str) -> str:
     return f"{url}{separator}v={next(_image_nonce)}"
 
 
+class ImageUrlNonce:
+    """Stable `?v=` nonce for a Discord image URL.
+
+    Discord's proxy caches an asset by its full URL, so re-stamping the nonce
+    on every presence send forces a re-download and visibly flickers the
+    image. Keep the nonced URL while the resolved image is unchanged and
+    re-stamp only when it changes (track/art/tunnel) or after `refresh`
+    seconds, which still bounds how long a flaked first fetch can stay pinned
+    as the grey "?" tile.
+    """
+
+    def __init__(self, refresh: float):
+        self.refresh = refresh
+        self._raw: str | None = None
+        self._url: str | None = None
+        self._at = 0.0
+
+    def url_for(self, raw: str | None, now: float | None = None) -> str | None:
+        if not raw:
+            # keep the last nonced URL: a temporary cache miss (e.g. ART_TTL
+            # expiry while the art thread re-resolves) must not mint a new
+            # nonce when the same image comes back
+            return None
+        if now is None:
+            now = time.monotonic()
+        if raw != self._raw or self._url is None or now - self._at >= self.refresh:
+            self._raw = raw
+            self._url = fresh_image_url(raw)
+            self._at = now
+        return self._url
+
+
 def read_valid_art(path: Path, accept=None) -> bytes | None:
     try:
         data = path.read_bytes()

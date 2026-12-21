@@ -9,12 +9,12 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 
 from .artwork import (
-    ArtworkResolver, ArtWorker, fresh_image_url, idle_image_target, local_idle_image_ok,
+    ArtworkResolver, ArtWorker, ImageUrlNonce, idle_image_target, local_idle_image_ok,
 )
 from .config import IdlePresenceConfig, PresenceConfig
 from .constants import (
-    HEARTBEAT_QUIET, IDLE_ART_ROUTE, PAUSE_TIMEOUT, PROGRESS_WAIT, RESUME_THROTTLE,
-    SEEK_BASE_MAX_AGE, STATUS_DISPLAY_MAP,
+    ART_NONCE_REFRESH, HEARTBEAT_QUIET, IDLE_ART_ROUTE, PAUSE_TIMEOUT, PROGRESS_WAIT,
+    RESUME_THROTTLE, SEEK_BASE_MAX_AGE, STATUS_DISPLAY_MAP,
 )
 from .mpris import MprisServer
 from .presence import PresenceBridge, build_idle_payload, build_payload, slot_value
@@ -112,6 +112,9 @@ def run_worker(
     debouncer: Debouncer,
     art_worker: ArtWorker,
 ) -> None:
+    image_nonce = ImageUrlNonce(ART_NONCE_REFRESH)
+    idle_image_nonce = ImageUrlNonce(ART_NONCE_REFRESH)
+
     def identity_of(meta: dict) -> tuple[str, str, str]:
         return (meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "")
 
@@ -119,14 +122,14 @@ def run_worker(
         """Resolve the configured image to the value Discord should receive."""
         kind, path = idle_image_target(cfg.get("image"), idle_config.path.parent)
         if kind == "url":
-            return fresh_image_url(str(cfg.get("image") or "").strip())
+            return idle_image_nonce.url_for(str(cfg.get("image") or "").strip())
         if kind == "asset":
             return str(cfg.get("image") or "").strip() or None
         if kind == "local" and path is not None:
             # local files ride the same tunnel as cover art; nothing is
             # served before the endpoint is actually reachable
             if tunnel.ready and tunnel.url and local_idle_image_ok(path):
-                return fresh_image_url(f"{tunnel.url}{IDLE_ART_ROUTE}")
+                return idle_image_nonce.url_for(f"{tunnel.url}{IDLE_ART_ROUTE}")
         return None
 
     def publish_idle(reason: str, force: bool = False, throttle: float | None = RESUME_THROTTLE) -> None:
@@ -193,7 +196,7 @@ def run_worker(
         mapping = config.get()
         payload = build_payload(
             meta,
-            fresh_image_url(image_url) if image_url else None,
+            image_nonce.url_for(image_url),
             progress_snap,
             mapping,
         )
@@ -255,7 +258,7 @@ def run_worker(
         if last_payload is None:
             return
         payload = dict(last_payload)
-        payload["large_image"] = fresh_image_url(url)
+        payload["large_image"] = image_nonce.url_for(url)
         # the image-less publish dropped the hover text (assets without
         # large_image render a "?" tile): restore it alongside the image
         value = slot_value(config.get().get("large_text"), current_meta)
@@ -468,7 +471,7 @@ def run_worker(
                     if mpris is not None:
                         mpris.publish(current_meta, image_url, paused=False)
                 if image_url:
-                    payload["large_image"] = fresh_image_url(image_url)
+                    payload["large_image"] = image_nonce.url_for(image_url)
                     value = slot_value(mapping.get("large_text"), current_meta)
                     if value:
                         payload["large_text"] = value
