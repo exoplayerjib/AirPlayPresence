@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # End-user installer for AirPlayPresence.
 #
-# Installs system dependencies (uxplay, GStreamer plugins, Avahi, cloudflared),
-# opens AirPlay firewall ports if ufw or firewalld is active, sets up the
-# Python virtual environment and package, saves your Discord Application ID to
-# .client-id (mode 600), and optionally installs a systemd user service.
+# Installs system build/runtime dependencies (CMake, C/C++ toolchain, GStreamer
+# + dev headers, OpenSSL, libplist, Avahi, cloudflared), initializes the UxPlay
+# submodule, opens AirPlay firewall ports if ufw or firewalld is active, builds
+# the embedded AirPlay C++ extension into the Python virtualenv, saves your
+# Discord Application ID to .client-id (mode 600), and optionally installs a
+# systemd user service.
 #
 # Usage:
 #   ./install.sh                  # interactive install
@@ -86,7 +88,7 @@ Options:
   --client-id ID    Save the Discord Application ID to .client-id (mode 600)
   -y, --yes         Accept default answers without prompting (does not launch
                     the app or enable the systemd service unless --systemd is set)
-  --skip-system     Skip installing OS packages (uxplay, GStreamer, Avahi)
+  --skip-system     Skip installing OS packages (build tools, GStreamer, Avahi, dev libs)
   --skip-tunnel     Skip installing cloudflared (cover-art quick tunnel)
   --skip-firewall   Skip configuring ufw / firewalld ports
   --systemd         Install the systemd user service (airplaypresence.service)
@@ -301,14 +303,22 @@ apt_pkg_exists() {
 
 install_system_apt() {
     local pkgs=()
-    local optional_missing=()
     local core=(
+        cmake
+        g++
+        pkg-config
+        libssl-dev
+        libplist-dev
+        libavahi-compat-libdnssd-dev
+        libgstreamer1.0-dev
+        libgstreamer-plugins-base1.0-dev
         avahi-daemon
         gstreamer1.0-plugins-base
         gstreamer1.0-plugins-good
         gstreamer1.0-plugins-bad
         gstreamer1.0-libav
         python3
+        python3-dev
         python3-venv
         python3-pip
     )
@@ -321,14 +331,6 @@ install_system_apt() {
     info "Updating apt package lists..."
     if ! run_priv apt-get update; then
         warn "apt-get update reported errors; continuing with available package cache."
-    fi
-
-    if command -v uxplay >/dev/null 2>&1; then
-        info "uxplay is already installed ($(command -v uxplay))."
-    elif apt_pkg_exists uxplay; then
-        pkgs+=(uxplay)
-    else
-        optional_missing+=(uxplay)
     fi
 
     local pkg
@@ -360,28 +362,26 @@ install_system_apt() {
             return 1
         fi
     fi
-
-    if [[ ${#optional_missing[@]} -gt 0 ]]; then
-        warn "uxplay is not available in your configured apt repositories."
-        info "You can build it from https://github.com/FDH2/UxPlay or upgrade to a newer release."
-    fi
 }
 
 install_system_dnf() {
     local core=(
+        cmake
+        gcc-c++
+        pkgconf-pkg-config
+        openssl-devel
+        libplist-devel
+        avahi-compat-libdns_sd-devel
+        gstreamer1-devel
+        gstreamer1-plugins-base-devel
         avahi
         gstreamer1-plugins-base
         gstreamer1-plugins-good
         gstreamer1-plugins-bad
         python3
+        python3-devel
         python3-pip
     )
-
-    if ! command -v uxplay >/dev/null 2>&1; then
-        core=(uxplay "${core[@]}")
-    else
-        info "uxplay is already installed ($(command -v uxplay))."
-    fi
 
     if ! has_priv; then
         warn "sudo not found; cannot run dnf. Install packages manually."
@@ -403,7 +403,13 @@ install_system_dnf() {
 
 install_system_arch() {
     local pkgs=(
+        cmake
+        gcc
+        pkgconf
+        openssl
+        libplist
         avahi
+        gstreamer
         gst-plugins-base
         gst-plugins-good
         gst-plugins-bad
@@ -416,43 +422,10 @@ install_system_arch() {
         return 1
     fi
 
-    if ! command -v uxplay >/dev/null 2>&1 && pacman -Si uxplay >/dev/null 2>&1; then
-        pkgs+=(uxplay)
-    fi
-
     info "Installing official packages: ${pkgs[*]}"
     if ! run_priv pacman -S --needed --noconfirm "${pkgs[@]}"; then
         err "pacman install failed."
         return 1
-    fi
-
-    if ! command -v uxplay >/dev/null 2>&1; then
-        local aur_helper=""
-        if command -v paru >/dev/null 2>&1; then
-            aur_helper="paru"
-        elif command -v yay >/dev/null 2>&1; then
-            aur_helper="yay"
-        fi
-
-        if [[ -n $aur_helper && $EUID -ne 0 && ( $ASSUME_YES -eq 1 || -t 0 ) ]]; then
-            local aur_flags=(--needed)
-            if [[ $ASSUME_YES -eq 1 ]]; then
-                aur_flags+=(--noconfirm)
-            fi
-            if ask_yn "uxplay is in the AUR. Install it using $aur_helper?" "Y"; then
-                if ! "$aur_helper" -S "${aur_flags[@]}" uxplay; then
-                    warn "$aur_helper failed to install uxplay."
-                fi
-            fi
-        elif [[ -n $aur_helper && $EUID -ne 0 ]]; then
-            warn "uxplay is in the AUR; run '$aur_helper -S uxplay' interactively to install it."
-        elif [[ -n $aur_helper ]]; then
-            warn "uxplay is in the AUR; run '$aur_helper -S uxplay' as a non-root user."
-        else
-            warn "uxplay is not in Arch's official repositories (it lives in the AUR)."
-            info "Install an AUR helper (e.g. yay or paru) and run: yay -S uxplay"
-            info "Or build from source: https://github.com/FDH2/UxPlay"
-        fi
     fi
 }
 
@@ -494,7 +467,7 @@ configure_avahi() {
 }
 
 step_system_packages() {
-    step "System dependencies (uxplay, GStreamer, Avahi)"
+    step "System dependencies (build toolchain, GStreamer, OpenSSL, libplist, Avahi)"
     if [[ $SKIP_SYSTEM -eq 1 ]]; then
         info "Skipped (--skip-system)."
     else
@@ -504,21 +477,21 @@ step_system_packages() {
             pacman) install_system_arch || true ;;
             *)
                 warn "Unsupported package manager; please install manually:"
-                info "  uxplay, Avahi (avahi-daemon), GStreamer plugins (base, good, bad, libav), Python 3.10+"
+                info "  cmake, C/C++ compiler, pkg-config, OpenSSL dev, libplist dev, Avahi dns_sd dev, GStreamer plugins + dev headers, Python 3.10+ dev"
                 ;;
         esac
     fi
 
-    if command -v uxplay >/dev/null 2>&1; then
-        ok "uxplay found ($(command -v uxplay))"
-        SUM_UXPLAY="ok"
+    if command -v cmake >/dev/null 2>&1 && (command -v g++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1); then
+        ok "C/C++ build toolchain found (cmake + compiler)"
+        SUM_UXPLAY="ok (embedded)"
     else
         if [[ $SKIP_SYSTEM -eq 1 ]]; then
-            warn "uxplay not found on PATH (--skip-system was set)."
-            SUM_UXPLAY="missing (skipped)"
+            warn "cmake or C++ compiler not found on PATH (--skip-system was set)."
+            SUM_UXPLAY="missing toolchain (skipped)"
         else
-            err "uxplay not found on PATH. Install it from your package manager or https://github.com/FDH2/UxPlay"
-            SUM_UXPLAY="missing"
+            err "cmake or C++ compiler not found on PATH; required to build embedded libairplay."
+            SUM_UXPLAY="missing toolchain"
             HARD_FAILURES=$((HARD_FAILURES + 1))
         fi
     fi
@@ -758,22 +731,32 @@ step_venv() {
         ok "Existing $VENV_DIR is healthy"
     fi
 
-    info "Upgrading pip..."
-    if ! "$VENV_DIR/bin/python" -m pip install --upgrade pip; then
-        warn "Could not upgrade pip; continuing with current version."
+    if [[ ! -f third_party/uxplay/lib/raop.h ]]; then
+        info "Initializing UxPlay git submodule..."
+        if ! git submodule update --init --recursive; then
+            err "Failed to initialize third_party/uxplay submodule."
+            SUM_VENV="failed (submodule)"
+            HARD_FAILURES=$((HARD_FAILURES + 1))
+            return
+        fi
     fi
 
-    info "Installing AirPlayPresence and pinned dependencies..."
-    if ! "$VENV_DIR/bin/python" -m pip install -e .; then
-        err "pip install -e . failed."
+    info "Upgrading pip and installing build tools..."
+    if ! "$VENV_DIR/bin/python" -m pip install --upgrade pip scikit-build-core pybind11; then
+        warn "Could not install/upgrade build tools; continuing with current environment."
+    fi
+
+    info "Building embedded AirPlay extension and installing AirPlayPresence..."
+    if ! "$VENV_DIR/bin/python" -m pip install --no-build-isolation -e .; then
+        err "pip install --no-build-isolation -e . failed."
         SUM_VENV="failed (pip install)"
         HARD_FAILURES=$((HARD_FAILURES + 1))
         return
     fi
 
-    if "$VENV_DIR/bin/python" -c 'import airplay_presence, pypresence, watchdog, dbus_next, textual' >/dev/null 2>&1 \
+    if "$VENV_DIR/bin/python" -c 'import airplay_presence, airplay_presence._airplay, pypresence, watchdog, dbus_next, textual' >/dev/null 2>&1 \
         && "$VENV_DIR/bin/python" -m airplay_presence --help >/dev/null 2>&1; then
-        ok "AirPlayPresence installed and import check passed"
+        ok "AirPlayPresence and native _airplay extension verified"
         SUM_VENV="ok"
     else
         err "Package installation verification failed."

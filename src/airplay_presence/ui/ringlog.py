@@ -14,7 +14,7 @@ import collections
 import logging
 import threading
 
-from .constants import RING_CAPACITY
+from ..constants import RING_CAPACITY
 
 
 class LogLine:

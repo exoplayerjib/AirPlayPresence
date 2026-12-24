@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "airplay-presence"
-version = "1.1.0"
-description = "Show uxplay AirPlay Now-Playing metadata as Discord Rich Presence, with MPRIS and a local web UI."
+version = "2.0.0"
+description = "Embedded AirPlay audio receiver (libairplay + GStreamer) with Discord Rich Presence, MPRIS, TUI, and a local web UI."
 readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
@@ -16,11 +16,26 @@ dependencies = [
     "textual==8.2.8",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
 [project.scripts]
 airplay-presence = "airplay_presence.__main__:main"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[tool.scikit-build]
+wheel.packages = ["src/airplay_presence"]
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+editable.rebuild = false
+editable.mode = "redirect"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+markers = [
+    "native: tests that import and exercise the compiled airplay_presence._airplay extension",
+]

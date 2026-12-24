@@ -5,7 +5,7 @@ import os
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run uxplay and mirror its AirPlay Now-Playing metadata to Discord Rich Presence, with a local web UI."
+        description="Run the embedded AirPlay receiver and mirror Now-Playing metadata to Discord Rich Presence, with MPRIS, TUI, and a local web UI."
     )
     parser.add_argument(
         "--client-id",

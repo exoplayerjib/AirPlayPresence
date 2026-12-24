@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.16)
+project(airplay_presence_native LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(USE_DNS_SD "Use system Avahi/Bonjour dns_sd.h instead of internal mdnsd" ON)
+
+set(UXPLAY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/uxplay")
+if(NOT EXISTS "${UXPLAY_ROOT}/lib/raop.h")
+    message(FATAL_ERROR "third_party/uxplay submodule is missing. Run: git submodule update --init --recursive")
+endif()
+
+if(UNIX AND NOT APPLE)
+    add_definitions(-DFULL_RANGE_RGB_FIX)
+endif()
+
+if(USE_DNS_SD OR (APPLE AND NOT USE_MDNS))
+    message(STATUS "AirPlayPresence: using external dns_sd (Avahi/Bonjour) for mDNS")
+    add_definitions(-DEXTERNAL_DNS_SD)
+    if(APPLE)
+        add_definitions(-DUXPLAY_HAVE_APPLE_P2P)
+    else()
+        add_definitions(-DSUPPRESS_AVAHI_COMPAT_WARNING)
+    endif()
+    add_subdirectory("${UXPLAY_ROOT}/lib/dns_sd" "${CMAKE_BINARY_DIR}/uxplay/dns_sd")
+else()
+    message(STATUS "AirPlayPresence: using internal mdnsd for mDNS")
+    add_subdirectory("${UXPLAY_ROOT}/lib/mdnsd" "${CMAKE_BINARY_DIR}/uxplay/mdnsd")
+endif()
+
+add_subdirectory("${UXPLAY_ROOT}/lib/llhttp" "${CMAKE_BINARY_DIR}/uxplay/llhttp")
+add_subdirectory("${UXPLAY_ROOT}/lib/playfair" "${CMAKE_BINARY_DIR}/uxplay/playfair")
+add_subdirectory("${UXPLAY_ROOT}/lib/fairplay_v2" "${CMAKE_BINARY_DIR}/uxplay/fairplay_v2")
+add_subdirectory("${UXPLAY_ROOT}/lib" "${CMAKE_BINARY_DIR}/uxplay/lib")
+
+add_subdirectory(native)

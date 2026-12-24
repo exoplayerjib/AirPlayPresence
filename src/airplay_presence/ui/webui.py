@@ -7,15 +7,17 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .artwork import (
+from ..artwork import (
     idle_image_target, local_idle_image_ok, read_idle_image, valid_art_bytes,
 )
-from .config import (
-    ROTATION_MAX_INTERVAL, ROTATION_MIN_INTERVAL, STATUS_DISPLAY_OPTIONS, SLOTS, valid_source,
-    IdlePresenceConfig, PresenceConfig,
+from ..config import (
+    IdlePresenceConfig, PresenceConfig, valid_source,
 )
-from .constants import ART_SERVER_MAX_CONCURRENT, IDLE_ART_ROUTE
-from .state import AppState
+from ..constants import (
+    ART_SERVER_MAX_CONCURRENT, IDLE_ART_ROUTE, ROTATION_MAX_INTERVAL,
+    ROTATION_MIN_INTERVAL, SLOTS, STATUS_DISPLAY_OPTIONS,
+)
+from ..playback import SessionStore as AppState
 
 
 log = logging.getLogger("airplay-presence")
@@ -505,6 +507,7 @@ class WebUIManager:
         on_idle_change=None,
         on_buttons_change=None,
         tunnel=None,
+        local_art=None,
     ) -> None:
         self.port = port
         self.enabled = enabled
@@ -518,6 +521,7 @@ class WebUIManager:
         self._on_idle_change = on_idle_change
         self._on_buttons_change = on_buttons_change
         self._tunnel = tunnel
+        self._local_art = local_art
         self._server: ThreadingHTTPServer | None = None
         self._lock = threading.Lock()
         self._error: str | None = None
@@ -568,6 +572,7 @@ class WebUIManager:
                 on_idle_change=self._on_idle_change,
                 on_buttons_change=self._on_buttons_change,
                 tunnel=self._tunnel,
+                local_art=self._local_art,
             )
             if server is None:
                 self._error = errors[-1] if errors else f"cannot bind port {self.port}"
@@ -636,10 +641,13 @@ def make_ui_server(
     on_idle_change=None,
     on_buttons_change=None,
     tunnel=None,
+    local_art=None,
 ) -> ThreadingHTTPServer | None:
     def art_stamp() -> str:
-        """Fingerprint of the -ca cover file (size+mtime_ns, "" while absent)
-        so the page reloads /art exactly when uxplay rewrites the cover."""
+        """Fingerprint of the active cover art (memory or file) so the page
+        reloads /art whenever the cover changes."""
+        if local_art is not None:
+            return local_art.art_stamp()
         try:
             st = image_path.stat()
         except OSError:
@@ -703,10 +711,13 @@ def make_ui_server(
                 body = json.dumps(config.get()).encode()
                 self._send(200, "application/json", body)
             elif route == "/art":
-                try:
-                    data = image_path.read_bytes()
-                except OSError:
-                    data = b""
+                if local_art is not None:
+                    data = local_art.current_bytes() or b""
+                else:
+                    try:
+                        data = image_path.read_bytes()
+                    except OSError:
+                        data = b""
                 if not valid_art_bytes(data):
                     self.send_error(404)
                     return

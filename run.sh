@@ -63,10 +63,10 @@ fi
 if [[ ! -x .venv/bin/python ]]; then
     echo "creating virtualenv (.venv) ..."
     python3 -m venv .venv
-    .venv/bin/pip install --quiet --upgrade pip
-    .venv/bin/pip install --quiet -e .
-else
-    .venv/bin/pip install --quiet -e . >/dev/null 2>&1 || true
+    .venv/bin/pip install --quiet --upgrade pip scikit-build-core pybind11
+    .venv/bin/pip install --quiet --no-build-isolation -e .
+elif ! .venv/bin/python -c "import airplay_presence._airplay" >/dev/null 2>&1; then
+    .venv/bin/pip install --quiet --no-build-isolation --no-deps -e .
 fi
 
 mkdir -p "$PID_DIR"

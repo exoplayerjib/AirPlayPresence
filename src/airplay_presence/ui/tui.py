@@ -31,16 +31,16 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, RichLog, Select, Static
 
-from .constants import (
+from ..constants import (
     ART_TTL,
     LOG_LEVEL_OPTIONS,
     TUI_COMPACT_WIDTH,
     TUI_TICK,
 )
-from .artwork import idle_image_target, local_idle_image_ok
-from .config import normalize_buttons_config
-from .constants import BUTTON_LABEL_LIMIT, BUTTON_MAX_COUNT, BUTTON_URL_LIMIT, DEFAULT_BUTTON
-from .presence import resolve_button
+from ..artwork import idle_image_target, local_idle_image_ok
+from ..config import normalize_buttons_config
+from ..constants import BUTTON_LABEL_LIMIT, BUTTON_MAX_COUNT, BUTTON_URL_LIMIT, DEFAULT_BUTTON
+from ..presence import resolve_button
 
 log = logging.getLogger("airplay-presence")
 
@@ -131,7 +131,7 @@ def cover_info(path: Path) -> dict:
     Cached by (size, mtime_ns): the TUI asks once per tick, and re-reading a
     150 KB JPEG four times a second just to re-validate it is pure waste.
     """
-    from .artwork import valid_art_bytes
+    from ..artwork import valid_art_bytes
 
     key = str(path)
     try:
@@ -213,6 +213,7 @@ class UiContext:
     webui: object | None = None
     mpris: object | None = None
     uxplay: tuple | None = None
+    local_art: object | None = None
     stop_event: threading.Event | None = None
     activate_discord: "Callable[[str], bool] | None" = None
     on_tick: "Callable[[], None] | None" = None
@@ -1048,7 +1049,10 @@ class AirPlayPresenceApp(App[None]):
         if proc is None:
             ux.set("off (--no-uxplay)", "dim")
         elif proc.poll() is None:
-            ux.set(f"pid {proc.pid}", "ok")
+            if getattr(proc, "is_embedded", False):
+                ux.set(f"embedded ({proc.pid})", "ok")
+            else:
+                ux.set(f"pid {proc.pid}", "ok")
         else:
             ux.set("exited", "error")
 
@@ -1282,7 +1286,10 @@ class AirPlayPresenceApp(App[None]):
         if proc is None:
             ux_text, ux_style = "disabled (--no-uxplay)", f"dim {FAINT}"
         elif proc.poll() is None:
-            ux_text, ux_style = f"running (pid {proc.pid})", OK
+            if getattr(proc, "is_embedded", False):
+                ux_text, ux_style = f"embedded (pid {proc.pid})", OK
+            else:
+                ux_text, ux_style = f"running (pid {proc.pid})", OK
         else:
             ux_text, ux_style = f"terminated (code {proc.returncode})", ERR
 
@@ -1397,6 +1404,15 @@ class AirPlayPresenceApp(App[None]):
         return f"enabled · {count} button(s) · {scope_text}", style
 
     def _cover_summary(self) -> str:
+        local_art = self.ctx.local_art
+        if local_art is not None:
+            info = local_art.cover_info()
+            if not info["exists"]:
+                return "missing"
+            if info["empty"]:
+                return "empty (in-memory)" if info.get("source") == "memory" else f"empty ({Path(self.ctx.cover_path).name})"
+            kind = "valid JPEG" if info["valid"] else "placeholder / wrong format"
+            return f"{info['size']} bytes, {kind}, changed {fmt_ago(info['age'])}"
         return describe_cover(Path(self.ctx.cover_path))
 
     # --------------------------------------------------------------- actions
@@ -2385,7 +2401,9 @@ class CoverArtCacheScreen(ModalScreen[None]):
         rows = artwork.cache_entries()
         last_failure = getattr(artwork, "last_failure_kind", None)
         cover = Path(self.ctx.cover_path)
-        info = cover_info(cover)
+        local_art = self.ctx.local_art
+        info = local_art.cover_info() if local_art is not None else cover_info(cover)
+        source_label = "in-memory" if info.get("source") == "memory" else str(cover)
         self._rows = rows
         signature = (
             tuple((row["title"], row["artist"], row["source"], int(row["age"]), row["current"]) for row in rows),
@@ -2421,7 +2439,7 @@ class CoverArtCacheScreen(ModalScreen[None]):
 
         self.query_one("#cache-file", KeyValuePanel).set_rows(
             [
-                ("path", str(cover), None),
+                ("path", source_label, None),
                 ("state", file_state, None),
                 ("format", format_text, format_style),
             ]

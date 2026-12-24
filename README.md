@@ -8,7 +8,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 
 ## Features
 
-- **Self-contained AirPlay server** — spawns `uxplay` itself as a headless, audio-only receiver (no mirroring window); just pick it from the AirPlay menu on your device.
+- **Embedded single-process AirPlay server** — compiles UxPlay's `libairplay` and audio-only GStreamer renderer as an in-process C++ extension (`airplay_presence._airplay`, via the `third_party/uxplay` git submodule); no external `uxplay` binary or temp files needed. Just pick it from the AirPlay menu on your device.
 - **Discord Rich Presence** — "Listening to Apple Music" with cover art and a live elapsed / remaining timer.
 - **Editable presence lines** — choose what goes on each of the four Discord lines (title / artist / album / album artist / genre / fixed text) and what the member-list badge shows, right from the web UI. Saved across restarts.
 - **Custom presence when idle** — your own activity (four text lines, image, activity type, optional timer) shown while nothing is playing, while playback is paused, and while a track waits for the cover-art tunnel. Edit it in `~/.config/airplay-presence/idle-presence.conf`, the TUI (`I`) or the web UI; it is off until you enable it.
@@ -24,7 +24,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 
 - Linux (Avahi/mDNS enabled — standard on most desktops)
 - Python **3.10+**
-- [`uxplay`](https://github.com/FDH2/UxPlay) and its GStreamer plugins
+- Build toolchain (`cmake`, C++17 compiler, `pkg-config`) and dev headers for OpenSSL, `libplist`, Avahi `dns_sd`, and GStreamer + plugins (`base`, `good`, `bad`, `libav`)
 - [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for tunnel-served cover art (no Cloudflare account or domain needed)
 - The **Discord desktop app** running on the same machine
 
@@ -42,18 +42,30 @@ cd AirPlayPresence
 
 ### Manual install
 
-#### 1. Install uxplay + GStreamer
+#### 1. Install build tools, GStreamer, and Avahi
 
 ```bash
 # Debian / Ubuntu / Raspberry Pi OS
-sudo apt install uxplay avahi-daemon \
+sudo apt install cmake g++ pkg-config libssl-dev libplist-dev \
+  libavahi-compat-libdnssd-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  avahi-daemon python3-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
 
 # Fedora
-sudo dnf install uxplay gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad gstreamer1-libav
+sudo dnf install cmake gcc-c++ pkgconf-pkg-config openssl-devel libplist-devel \
+  avahi-compat-libdns_sd-devel gstreamer1-devel gstreamer1-plugins-base-devel \
+  avahi python3-devel \
+  gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad gstreamer1-libav
 
 # Arch
-sudo pacman -S uxplay gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
+sudo pacman -S cmake gcc pkgconf openssl libplist avahi \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
+```
+
+If cloning manually, initialize the UxPlay submodule first:
+
+```bash
+git submodule update --init --recursive
 ```
 
 If sound doesn't work afterwards, also install the audio plugin matching your setup (`gstreamer1.0-pipewire`, `gstreamer1.0-pulseaudio`, or `gstreamer1.0-alsa` on Debian-based systems).
