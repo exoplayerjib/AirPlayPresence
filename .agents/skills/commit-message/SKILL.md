@@ -1,5 +1,5 @@
 ---
-name: Commit Message
+name: commit-message
 description: Enforce this repository's commit message format — short title, short explanation, and a "Model: <model name>" footer — when creating or amending commits
 ---
 
