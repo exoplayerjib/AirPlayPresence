@@ -30,7 +30,19 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 
 ## Install
 
-### 1. Install uxplay + GStreamer
+### Quick install (recommended)
+
+```bash
+git clone https://github.com/exoplayerjib/AirPlayPresence.git
+cd AirPlayPresence
+./install.sh
+```
+
+`install.sh` installs the system packages (`uxplay`, GStreamer plugins, Avahi, `cloudflared`), opens the AirPlay firewall ports if `ufw` or `firewalld` is active, sets up the Python virtual environment and package, saves your Discord Application ID to `.client-id` (mode 600), and optionally installs a systemd user service. Run `./install.sh --help` for flags (`--yes`, `--client-id`, `--systemd`, `--skip-*`).
+
+### Manual install
+
+#### 1. Install uxplay + GStreamer
 
 ```bash
 # Debian / Ubuntu / Raspberry Pi OS
@@ -46,7 +58,7 @@ sudo pacman -S uxplay gst-plugins-base gst-plugins-good gst-plugins-bad gst-liba
 
 If sound doesn't work afterwards, also install the audio plugin matching your setup (`gstreamer1.0-pipewire`, `gstreamer1.0-pulseaudio`, or `gstreamer1.0-alsa` on Debian-based systems).
 
-### 2. Firewall (important!)
+#### 2. Firewall (important!)
 
 AirPlay needs several ports open, plus mDNS discovery — if the server doesn't show up on your phone, this is almost always the reason.
 
@@ -72,7 +84,7 @@ sudo firewall-cmd --reload
 
 Using a custom port with `--port N`? Open **TCP and UDP N, N+1, N+2** instead (e.g. `--port 35000` → 35000–35002).
 
-### 3. Get AirPlayPresence
+#### 3. Get AirPlayPresence
 
 ```bash
 git clone https://github.com/exoplayerjib/AirplayPresence.git
@@ -88,7 +100,7 @@ DISCORD_CLIENT_ID=xxx ./run.sh   # or: from the environment
 ./run.sh -- --dry-run            # extra CLI flags after --
 ```
 
-### 4. Create the Discord application (one-time)
+#### 4. Create the Discord application (one-time)
 
 1. Open <https://discord.com/developers/applications> → **New Application**.
 2. Pick a name (it appears as a fallback when the first presence line is empty).
