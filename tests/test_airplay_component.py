@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import struct
 
-from airplay_presence.airplay import AirPlayCallbacks, AirPlayComponent, FileReplayBackend
+import pytest
+
+from airplay_presence.airplay import (
+    AirPlayCallbacks,
+    AirPlayComponent,
+    FileReplayBackend,
+    NativeAirPlayBackend,
+)
+from airplay_presence.cli import parse_args
 from airplay_presence.core import (
     ClientConnectionChanged,
     CoverArtReceived,
@@ -94,3 +102,54 @@ def test_file_replay_backend_polls_meta_and_cover(tmp_path):
     events.clear()
     backend.poll_once(comp._callbacks)
     assert events == [TrackChanged(metadata=None)]
+
+
+def test_native_backend_audio_sync_and_delay_validation():
+    backend = NativeAirPlayBackend(name="Test")
+    assert backend.audio_sync is True
+    assert backend.audio_delay_ms == 0.0
+
+    unsynced = NativeAirPlayBackend(name="Test", audio_sync=False)
+    assert unsynced.audio_sync is False
+
+    tuned = NativeAirPlayBackend(name="Test", audio_sync=True, audio_delay_ms=-125.5)
+    assert tuned.audio_sync is True
+    assert tuned.audio_delay_ms == pytest.approx(-125.5)
+
+    tuned.set_audio_delay_ms(30.25)
+    assert tuned.audio_delay_ms == pytest.approx(30.25)
+
+    for bad in (1500.0, -1000.1, float("nan"), float("-inf")):
+        with pytest.raises(ValueError):
+            NativeAirPlayBackend(name="Test", audio_delay_ms=bad)
+        with pytest.raises(ValueError):
+            tuned.set_audio_delay_ms(bad)
+
+
+def test_cli_audio_sync_and_delay_args():
+    defaults = parse_args(["--dry-run"])
+    assert defaults.audio_sync is True
+    assert defaults.audio_delay == 0.0
+
+    disabled = parse_args(["--dry-run", "--no-audio-sync"])
+    assert disabled.audio_sync is False
+    assert disabled.audio_delay == 0.0
+
+    synced = parse_args(["--dry-run", "--audio-sync"])
+    assert synced.audio_sync is True
+    assert synced.audio_delay == 0.0
+
+    neg_delay = parse_args(["--dry-run", "--audio-delay", "-150"])
+    assert neg_delay.audio_sync is True
+    assert neg_delay.audio_delay == pytest.approx(-150.0)
+
+    frac_delay = parse_args(["--dry-run", "--audio-delay", "25.5"])
+    assert frac_delay.audio_sync is True
+    assert frac_delay.audio_delay == pytest.approx(25.5)
+
+    with pytest.raises(SystemExit):
+        parse_args(["--dry-run", "--no-audio-sync", "--audio-delay", "-50"])
+
+    for bad in ("1500", "-1001", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_args(["--dry-run", "--audio-delay", bad])

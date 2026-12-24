@@ -171,6 +171,8 @@ class AppContainer:
             backend = NativeAirPlayBackend(
                 name=args.name,
                 port=args.port,
+                audio_sync=bool(getattr(args, "audio_sync", True)),
+                audio_delay_ms=float(getattr(args, "audio_delay", 0.0)),
             )
         airplay = AirPlayComponent(backend, bus)
 
@@ -231,7 +233,14 @@ class AppContainer:
         try:
             self.airplay.start()
             if self.airplay.mode == "native":
-                log.info("embedded AirPlay receiver running (port %s)", self.airplay.port)
+                if getattr(self.args, "audio_sync", True):
+                    log.info(
+                        "embedded AirPlay receiver running (port %s, audio sync enabled, delay %+g ms)",
+                        self.airplay.port,
+                        float(getattr(self.args, "audio_delay", 0.0)),
+                    )
+                else:
+                    log.info("embedded AirPlay receiver running (port %s)", self.airplay.port)
             else:
                 log.info("watching metadata files (%s)", self.meta_path)
         except Exception as exc:

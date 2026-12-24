@@ -40,6 +40,14 @@ namespace {
 constexpr double kSampleRate = 44100.0;
 constexpr double kDbLow = -30.0;
 constexpr double kDbHigh = 0.0;
+constexpr double kMaxAudioDelayMs = 1000.0;
+
+int64_t validate_audio_delay_ms_to_ns(double delay_ms) {
+    if (!std::isfinite(delay_ms) || std::abs(delay_ms) > kMaxAudioDelayMs) {
+        throw std::invalid_argument("audio_delay_ms must be between -1000 and 1000");
+    }
+    return static_cast<int64_t>(std::llround(delay_ms * 1'000'000.0));
+}
 
 std::string make_random_mac() {
     std::random_device rd;
@@ -98,13 +106,15 @@ public:
         std::string audio_device = "autoaudiosink",
         std::string keyfile = "",
         bool nohold = true,
-        bool audio_sync = false
+        bool audio_sync = true,
+        double audio_delay_ms = 0.0
     )
         : name_(std::move(name)),
           audio_device_(audio_device.empty() ? "autoaudiosink" : std::move(audio_device)),
           keyfile_(std::move(keyfile)),
           nohold_(nohold),
           audio_sync_(audio_sync) {
+        audio_delay_alac_ns_.store(validate_audio_delay_ms_to_ns(audio_delay_ms), std::memory_order_relaxed);
         if (!port_obj.is_none()) {
             int p = port_obj.cast<int>();
             if (p <= 0 || p > 65533) {
@@ -191,6 +201,18 @@ public:
 
     std::string name() const {
         return name_;
+    }
+
+    bool audio_sync() const {
+        return audio_sync_;
+    }
+
+    double audio_delay_ms() const {
+        return static_cast<double>(audio_delay_alac_ns_.load(std::memory_order_relaxed)) / 1'000'000.0;
+    }
+
+    void set_audio_delay_ms(double delay_ms) {
+        audio_delay_alac_ns_.store(validate_audio_delay_ms_to_ns(delay_ms), std::memory_order_relaxed);
     }
 
 private:
@@ -629,6 +651,13 @@ private:
             // ALAC: track RTP timestamp for 1s progress timer
             self->rtptime_curr_.store(data->rtp_time);
             self->monitor_progress_.store(true);
+            int64_t delay_ns = self->audio_delay_alac_ns_.load(std::memory_order_relaxed);
+            if (delay_ns != 0) {
+                int64_t adjusted = static_cast<int64_t>(data->ntp_time_remote) + delay_ns;
+                if (adjusted > 0) {
+                    data->ntp_time_remote = static_cast<uint64_t>(adjusted);
+                }
+            }
         } else if (data->ct == 4 || data->ct == 8) {
             // AAC (mirror mode): no progress timestamps available
             self->monitor_progress_.store(false);
@@ -768,7 +797,8 @@ private:
     std::string audio_device_;
     std::string keyfile_;
     bool nohold_ = true;
-    bool audio_sync_ = false;
+    bool audio_sync_ = true;
+    std::atomic<int64_t> audio_delay_alac_ns_{0};
     unsigned short requested_port_ = 0;
     std::string mac_address_;
     std::vector<char> hw_addr_;
@@ -810,14 +840,15 @@ PYBIND11_MODULE(_airplay, m) {
 
     py::class_<NativeAirPlayServer>(m, "NativeAirPlayServer")
         .def(
-            py::init<std::string, py::object, py::object, std::string, std::string, bool, bool>(),
+            py::init<std::string, py::object, py::object, std::string, std::string, bool, bool, double>(),
             py::arg("name") = "AirPlayPresence",
             py::arg("port") = py::none(),
             py::arg("hw_addr") = py::none(),
             py::arg("audio_device") = "autoaudiosink",
             py::arg("keyfile") = "",
             py::arg("nohold") = true,
-            py::arg("audio_sync") = false
+            py::arg("audio_sync") = true,
+            py::arg("audio_delay_ms") = 0.0
         )
         .def(
             "set_callbacks",
@@ -831,7 +862,10 @@ PYBIND11_MODULE(_airplay, m) {
         )
         .def("start", &NativeAirPlayServer::start)
         .def("stop", &NativeAirPlayServer::stop)
+        .def("set_audio_delay_ms", &NativeAirPlayServer::set_audio_delay_ms, py::arg("audio_delay_ms"))
         .def_property_readonly("is_running", &NativeAirPlayServer::is_running)
         .def_property_readonly("port", &NativeAirPlayServer::port)
-        .def_property_readonly("name", &NativeAirPlayServer::name);
+        .def_property_readonly("name", &NativeAirPlayServer::name)
+        .def_property_readonly("audio_sync", &NativeAirPlayServer::audio_sync)
+        .def_property("audio_delay_ms", &NativeAirPlayServer::audio_delay_ms, &NativeAirPlayServer::set_audio_delay_ms);
 }

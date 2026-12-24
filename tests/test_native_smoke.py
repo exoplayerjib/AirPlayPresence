@@ -32,3 +32,35 @@ def test_native_airplay_extension_import_and_lifecycle():
         assert server.is_running is False
         # Idempotent second stop
         server.stop()
+
+
+@pytest.mark.native
+def test_native_airplay_audio_sync_and_delay():
+    from airplay_presence._airplay import NativeAirPlayServer
+
+    default_server = NativeAirPlayServer(name="AirPlayDefault")
+    assert default_server.audio_sync is True
+    assert default_server.audio_delay_ms == 0.0
+
+    unsynced_server = NativeAirPlayServer(name="AirPlayUnsynced", audio_sync=False)
+    assert unsynced_server.audio_sync is False
+
+    server = NativeAirPlayServer(
+        name="AirPlaySyncTest",
+        audio_sync=True,
+        audio_delay_ms=-150.5,
+    )
+    assert server.audio_sync is True
+    assert server.audio_delay_ms == pytest.approx(-150.5)
+
+    server.set_audio_delay_ms(42.25)
+    assert server.audio_delay_ms == pytest.approx(42.25)
+
+    server.audio_delay_ms = -20.5
+    assert server.audio_delay_ms == pytest.approx(-20.5)
+
+    for bad in (1500.0, -1000.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            NativeAirPlayServer(name="AirPlayBadDelay", audio_delay_ms=bad)
+        with pytest.raises(ValueError):
+            server.set_audio_delay_ms(bad)

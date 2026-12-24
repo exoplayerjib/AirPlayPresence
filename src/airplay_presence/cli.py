@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 
-def parse_args() -> argparse.Namespace:
+from .constants import AUDIO_DELAY_MAX_MS
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run the embedded AirPlay receiver and mirror Now-Playing metadata to Discord Rich Presence, with MPRIS, TUI, and a local web UI."
     )
@@ -24,6 +28,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--port", type=int, default=None, help="AirPlay TCP port for uxplay (default: uxplay's legacy port set)")
     parser.add_argument("--name", default="AirPlayPresence", help="AirPlay server name shown on clients (default: AirPlayPresence)")
+    parser.add_argument(
+        "--audio-sync",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="sync AirPlay audio playback to client timestamps so audio matches iOS lyrics/video (default: on; --no-audio-sync disables for lower pause/skip latency)",
+    )
+    parser.add_argument(
+        "--audio-delay",
+        type=float,
+        default=None,
+        metavar="MS",
+        help="fine-tune audio sync delay in milliseconds (-1000 to 1000; positive delays audio, negative advances it)",
+    )
     parser.add_argument("--ui-port", type=int, default=8080, help="port for the local web UI (default 8080)")
     parser.add_argument("--no-ui", action="store_true", help="disable the local web UI entirely (no on-demand start either)")
     parser.add_argument(
@@ -58,7 +75,15 @@ def parse_args() -> argparse.Namespace:
         metavar="FILE",
         help="also write the full DEBUG-level log (exceptions, every Discord payload, timers, all uxplay output) to this file (default when the flag is bare: .run/airplay-presence.log)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.audio_delay is not None:
+        if not math.isfinite(args.audio_delay) or abs(args.audio_delay) > AUDIO_DELAY_MAX_MS:
+            parser.error("--audio-delay must be between -1000 and 1000 milliseconds")
+        if not args.audio_sync:
+            parser.error("--audio-delay requires audio sync (cannot be combined with --no-audio-sync)")
+        args.audio_delay = float(args.audio_delay)
+    else:
+        args.audio_delay = 0.0
     if not args.client_id and not args.dry_run:
         parser.error("--client-id (or DISCORD_CLIENT_ID) is required")
     if args.tunnel_port == args.ui_port and not args.no_tunnel and not args.no_ui:

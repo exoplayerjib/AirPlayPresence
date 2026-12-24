@@ -210,6 +210,8 @@ Use `--idle-config PATH` to keep the file somewhere else.
 | `--client-id` / `$DISCORD_CLIENT_ID` | — | Discord application ID |
 | `--port N` | legacy port set | AirPlay TCP port (uses N, N+1, N+2) |
 | `--name NAME` | `AirPlayPresence` | AirPlay server name shown on devices |
+| `--audio-sync` / `--no-audio-sync` | on | Sync AirPlay audio playback to client timestamps so PC audio matches iOS lyrics/video (adds ~2s latency on pause/skip; pass `--no-audio-sync` to disable) |
+| `--audio-delay MS` | `0` | Fine-tune audio sync delay in milliseconds (`-1000` to `1000`; positive delays audio, negative advances it) |
 | `--ui-port N` | 8080 | Local web UI port |
 | `--web-ui` | off | Start the local web UI at launch (it stays off until the TUI's W button otherwise) |
 | `--no-ui` / `--no-browser` | — | Disable the web UI entirely / never open a browser tab |
@@ -260,6 +262,7 @@ journalctl --user -u airplaypresence.service -f
 
 - **Server doesn't appear on the phone** — check the firewall section above; verify mDNS is running (`systemctl status avahi-daemon`).
 - **Connects but no sound** — missing GStreamer audio plugins; install `gstreamer1.0-libav` and the plugin for your audio server (PipeWire/Pulse/ALSA).
+- **Audio is ahead of Apple Music lyrics on the phone** — timestamp-based playback (`sync=true` in GStreamer, matching UxPlay's `-async`) is enabled by default so PC audio stays aligned with iOS lyrics. Use `--audio-delay MS` (`-1000` to `1000`; positive delays audio, negative advances it) to fine-tune for your DAC or Bluetooth speaker. If you prefer immediate pause/skip response instead of the ~2s AirPlay buffer delay, pass `--no-audio-sync`.
 - **No countdown timer in Discord** — progress data only exists for **audio-only (ALAC)** streaming, which is how Apple Music streams by default. Screen-mirroring (AAC) provides none — the presence still shows track info, just without times.
 - **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art` and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.
 - **Presence stops updating** — the Discord desktop app must be running on the same machine; sends are rate-limited to stay within Discord's limits (deferred sends are logged).

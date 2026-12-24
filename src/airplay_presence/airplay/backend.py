@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from ..constants import AUDIO_DELAY_MAX_MS
 from .dmap import parse_metadata_text
 
 log = logging.getLogger("airplay-presence")
+
+
+def _validate_audio_delay_ms(delay_ms: float) -> float:
+    value = float(delay_ms)
+    if not math.isfinite(value) or abs(value) > AUDIO_DELAY_MAX_MS:
+        raise ValueError(
+            f"audio_delay_ms must be between -{AUDIO_DELAY_MAX_MS:g} and {AUDIO_DELAY_MAX_MS:g}"
+        )
+    return value
 
 
 @dataclass
@@ -32,7 +43,8 @@ class NativeAirPlayBackend:
         audio_device: str = "autoaudiosink",
         keyfile: str = "",
         nohold: bool = True,
-        audio_sync: bool = False,
+        audio_sync: bool = True,
+        audio_delay_ms: float = 0.0,
     ) -> None:
         self._name = name
         self._requested_port = port
@@ -40,7 +52,8 @@ class NativeAirPlayBackend:
         self._audio_device = audio_device
         self._keyfile = keyfile
         self._nohold = nohold
-        self._audio_sync = audio_sync
+        self._audio_sync = bool(audio_sync)
+        self._audio_delay_ms = _validate_audio_delay_ms(audio_delay_ms)
         self._server = None
 
     @property
@@ -58,6 +71,19 @@ class NativeAirPlayBackend:
         p = int(self._server.port)
         return p if p > 0 else None
 
+    @property
+    def audio_sync(self) -> bool:
+        return self._audio_sync
+
+    @property
+    def audio_delay_ms(self) -> float:
+        return self._audio_delay_ms
+
+    def set_audio_delay_ms(self, delay_ms: float) -> None:
+        self._audio_delay_ms = _validate_audio_delay_ms(delay_ms)
+        if self._server is not None:
+            self._server.set_audio_delay_ms(self._audio_delay_ms)
+
     def start(self, callbacks: AirPlayCallbacks) -> None:
         from .._airplay import NativeAirPlayServer
 
@@ -69,6 +95,7 @@ class NativeAirPlayBackend:
             keyfile=self._keyfile,
             nohold=self._nohold,
             audio_sync=self._audio_sync,
+            audio_delay_ms=self._audio_delay_ms,
         )
         server.set_callbacks(
             on_metadata=callbacks.on_metadata,
