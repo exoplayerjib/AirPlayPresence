@@ -5,6 +5,8 @@ import threading
 
 import pytest
 
+from textual.widgets import Checkbox, Input, Select, Static
+
 from airplay_presence.artwork import ArtworkService, InMemoryLocalArtSource
 from airplay_presence.config import IdlePresenceConfig, PresenceConfig
 from airplay_presence.playback import ProgressTracker, SessionStore
@@ -15,6 +17,7 @@ from airplay_presence.ui.tui import (
     CoverArtCacheScreen,
     CustomButtonsScreen,
     IdlePresenceScreen,
+    PresenceConfigScreen,
     UiContext,
 )
 from tests.fakes import FakeTunnel, make_jpeg
@@ -29,8 +32,7 @@ class _FakeAirPlayHandle:
         return None
 
 
-@pytest.mark.asyncio
-async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
+def _make_ctx(tmp_path, events: list[str] | None = None):
     tunnel = FakeTunnel(url="https://demo.trycloudflare.com")
     local_art = InMemoryLocalArtSource(tunnel)
     local_art.update_bytes(make_jpeg())
@@ -40,10 +42,12 @@ async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
     state = SessionStore(progress)
     state.set_now_playing({"title": "Pulse", "artist": "Synth", "album": "Wave"}, None)
     state.set_mode("music")
+    state.set_status_line("state")
     ring = RingBufferHandler(level=logging.INFO)
     config = PresenceConfig(tmp_path / "config.json")
     idle_config = IdlePresenceConfig(tmp_path / "idle-presence.conf")
     bridge = PresenceService("123", 5.0, dry_run=True)
+    log_events = events if events is not None else []
 
     ctx = UiContext(
         state=state,
@@ -55,11 +59,20 @@ async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
         cover_path=tmp_path / "unused.jpg",
         config=config,
         idle_config=idle_config,
+        on_config_change=lambda: log_events.append("presence"),
+        on_idle_change=lambda: log_events.append("idle"),
+        on_buttons_change=lambda: log_events.append("buttons"),
         uxplay=(_FakeAirPlayHandle(), threading.Event()),
         local_art=local_art,
         stop_event=threading.Event(),
         dry_run=True,
     )
+    return ctx, config, idle_config, state
+
+
+@pytest.mark.asyncio
+async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
     app = AirPlayPresenceApp(ctx)
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
@@ -69,6 +82,13 @@ async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
         await pilot.press("l")
         await pilot.pause()
         await pilot.press("l")
+        await pilot.pause()
+
+        # Open & close Presence Config modal
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, PresenceConfigScreen)
+        await pilot.press("escape")
         await pilot.pause()
 
         # Open & close Cover Art Cache modal
@@ -96,3 +116,139 @@ async def test_tui_boots_toggles_logs_opens_modals_and_quits(tmp_path):
         await pilot.press("q")
         await pilot.pause()
         assert ctx.stop_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_tui_presence_modal_edits_lines_rotation_and_syncs_with_external_changes(tmp_path):
+    events: list[str] = []
+    ctx, config, idle_config, state = _make_ctx(tmp_path, events)
+    # Seed buttons so we also verify saving presence lines preserves them
+    config.set_buttons({
+        "buttons_enabled": True,
+        "buttons_on_music": True,
+        "buttons_on_idle": False,
+        "buttons": [{"enabled": True, "label": "Listen", "url": "https://example.com"}],
+    })
+
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, PresenceConfigScreen)
+
+        # Verify live "SHOWING" badge highlights the active status_line ("state", index 2)
+        assert str(screen.query_one("#pres-rot-live-2", Static).render()) == "SHOWING"
+        assert str(screen.query_one("#pres-rot-live-0", Static).render()) == ""
+
+        # Switch first line to custom text; blank custom text must be rejected
+        screen.query_one("#pres-slot-name", Select).value = "custom"
+        await pilot.pause()
+        assert screen.query_one("#pres-custom-name", Input).display is True
+        screen.action_save()
+        await pilot.pause()
+        assert config.get()["name"] == "apple music"  # unchanged on validation error
+
+        # Fill custom text, change second line, enable rotation, disable row 0 ("name"),
+        # move "state" above "details", and change interval to 60s
+        screen.query_one("#pres-custom-name", Input).value = "Hi-Fi Stream"
+        screen.query_one("#pres-slot-details", Select).value = "album"
+        screen.query_one("#pres-rot-enable", Checkbox).value = True
+        await pilot.pause()
+        assert screen.query_one("#pres-status-display", Select).disabled is True
+
+        # Uncheck row 0 ("name") -> enabled order becomes ["details", "state"]
+        screen.query_one("#pres-rot-cb-0", Checkbox).value = False
+        await pilot.pause()
+        assert screen._rot_order == ["details", "state"]
+
+        # Move row 1 ("state") up -> ["state", "details"]
+        screen._move_rot(1, -1)
+        await pilot.pause()
+        assert screen._rot_order == ["state", "details"]
+
+        screen.query_one("#pres-rot-interval", Select).value = 60
+        await pilot.pause()
+
+        screen.action_save()
+        await pilot.pause()
+        saved = config.get()
+        assert saved["name"] == "custom:Hi-Fi Stream"
+        assert saved["details"] == "album"
+        assert saved["status_rotation"] is True
+        assert saved["status_rotation_order"] == ["state", "details"]
+        assert saved["status_rotation_interval"] == 60
+        # Buttons must be preserved
+        assert saved["buttons_enabled"] is True
+        assert saved["buttons"][0]["label"] == "Listen"
+        assert "presence" in events
+
+        # Simulate Web UI editing config while TUI modal is open (and clean):
+        # _poll_live must sync the widgets automatically.
+        config.set({
+            "details": "genre",
+            "status_rotation": False,
+            "status_display": "name",
+            "status_rotation_interval": 120,
+        })
+        state.set_status_line("name")
+        screen._poll_live()
+        await pilot.pause()
+        assert screen.query_one("#pres-slot-details", Select).value == "genre"
+        assert screen.query_one("#pres-rot-enable", Checkbox).value is False
+        assert screen.query_one("#pres-status-display", Select).disabled is False
+        assert screen.query_one("#pres-status-display", Select).value == "name"
+        assert screen.query_one("#pres-rot-interval", Select).value == 120
+
+        # If user has unsaved local edits, external change must NOT clobber them
+        screen.query_one("#pres-slot-details", Select).value = "artist"
+        await pilot.pause()
+        config.set({"details": "title"})
+        screen._poll_live()
+        await pilot.pause()
+        assert screen.query_one("#pres-slot-details", Select).value == "artist"
+        assert screen._external_notice is True
+
+        # Reload pulls in the external value and clears the notice
+        screen.action_reload()
+        await pilot.pause()
+        assert screen.query_one("#pres-slot-details", Select).value == "title"
+        assert screen._external_notice is False
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Verify IdlePresenceScreen also auto-syncs external changes when clean
+        await pilot.press("i")
+        await pilot.pause()
+        idle_screen = app.screen
+        assert isinstance(idle_screen, IdlePresenceScreen)
+        idle_config.set({"enabled": True, "details": "From Web UI"})
+        idle_screen._poll_external()
+        await pilot.pause()
+        assert idle_screen.query_one("#idle-enabled", Checkbox).value is True
+        assert idle_screen.query_one("#idle-details", Input).value == "From Web UI"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Verify CustomButtonsScreen also auto-syncs external changes when clean
+        await pilot.press("b")
+        await pilot.pause()
+        btn_screen = app.screen
+        assert isinstance(btn_screen, CustomButtonsScreen)
+        config.set_buttons({
+            "buttons_enabled": True,
+            "buttons_on_music": False,
+            "buttons_on_idle": True,
+            "buttons": [{"enabled": True, "label": "Synced", "url": "https://sync.example"}],
+        })
+        btn_screen._poll_external()
+        await pilot.pause()
+        assert btn_screen.query_one("#buttons-on-music", Checkbox).value is False
+        assert btn_screen.query_one("#buttons-b0-label", Input).value == "Synced"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        await pilot.press("q")
+        await pilot.pause()

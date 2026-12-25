@@ -120,8 +120,14 @@ class IdlePresenceConfig:
         self.path = path
         self._lock = threading.Lock()
         self._mapping: dict = dict(DEFAULT_IDLE_CONFIG)
+        self._revision = 1
         self._stamp: tuple[int, int] | None = None
         self._load(create=True)
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def _stamp_of(self) -> tuple[int, int] | None:
         try:
@@ -149,6 +155,8 @@ class IdlePresenceConfig:
         with self._lock:
             changed = mapping != self._mapping
             self._mapping = mapping
+            if changed:
+                self._revision += 1
         self._stamp = stamp
         return changed
 
@@ -170,6 +178,7 @@ class IdlePresenceConfig:
         data = normalize_idle_config(mapping)
         with self._lock:
             self._mapping = data
+            self._revision += 1
         self._write(data)
         log.info("custom presence saved to %s", self.path)
         return self.get()

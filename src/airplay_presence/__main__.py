@@ -136,6 +136,7 @@ def main() -> int:
                     cover_path=container.image_path,
                     config=container.config,
                     idle_config=container.idle_config,
+                    on_config_change=lambda: container.bus.publish(ConfigUpdated(kind="presence")),
                     on_idle_change=lambda: container.bus.publish(ConfigUpdated(kind="idle")),
                     on_buttons_change=lambda: container.bus.publish(ConfigUpdated(kind="buttons")),
                     stop_event=container.stop_event,

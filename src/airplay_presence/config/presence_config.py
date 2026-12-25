@@ -123,7 +123,13 @@ class PresenceConfig:
         self.path = path
         self._lock = threading.Lock()
         self._mapping: dict = copy.deepcopy(DEFAULT_CONFIG)
+        self._revision = 1
         self._load()
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def _load(self) -> None:
         try:
@@ -184,6 +190,7 @@ class PresenceConfig:
             merged = copy.deepcopy(self._mapping)
             merged.update(copy.deepcopy(dict(mapping)))
             self._mapping = merged
+            self._revision += 1
             data = copy.deepcopy(merged)
         self._write(data)
         return self.get()
@@ -194,6 +201,7 @@ class PresenceConfig:
             merged = copy.deepcopy(self._mapping)
             merged.update(values)
             self._mapping = merged
+            self._revision += 1
             payload = copy.deepcopy(merged)
         self._write(payload)
         log.info("custom buttons saved to %s", self.path)

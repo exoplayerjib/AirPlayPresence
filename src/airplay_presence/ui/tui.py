@@ -32,15 +32,26 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, RichLog, Select, Static
 
 from ..constants import (
+    APPLE_MUSIC,
     ART_TTL,
+    BUTTON_LABEL_LIMIT,
+    BUTTON_MAX_COUNT,
+    BUTTON_URL_LIMIT,
+    CUSTOM_PREFIX,
+    DEFAULT_BUTTON,
+    DEFAULT_CONFIG,
+    FIELD_LIMIT,
     LOG_LEVEL_OPTIONS,
+    ROTATION_MAX_INTERVAL,
+    ROTATION_MIN_INTERVAL,
+    SLOTS,
+    STATUS_DISPLAY_OPTIONS,
     TUI_COMPACT_WIDTH,
     TUI_TICK,
 )
 from ..artwork import idle_image_target, local_idle_image_ok
-from ..config import normalize_buttons_config
-from ..constants import BUTTON_LABEL_LIMIT, BUTTON_MAX_COUNT, BUTTON_URL_LIMIT, DEFAULT_BUTTON
-from ..presence import resolve_button
+from ..config import normalize_buttons_config, valid_source
+from ..presence import resolve_button, slot_value
 
 log = logging.getLogger("airplay-presence")
 
@@ -94,6 +105,55 @@ LEVEL_LABELS = {
     "warning": "Warn+",
     "error": "Errors",
 }
+
+PRESENCE_FIELD_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Title", "title"),
+    ("Artist", "artist"),
+    ("Album", "album"),
+    ("Album artist", "album artist"),
+    ("Genre", "genre"),
+    ("Apple Music (fixed)", APPLE_MUSIC),
+    ("Custom text…", "custom"),
+    ("(nothing)", "none"),
+)
+PRESENCE_SLOT_LABELS: tuple[tuple[str, str], ...] = (
+    ("name", "First line (Listening to …)"),
+    ("details", "Second line"),
+    ("state", "Third line"),
+    ("large_text", "Fourth line (image text)"),
+)
+STATUS_DISPLAY_CHOICES: tuple[tuple[str, str], ...] = (
+    ("First line (Apple Music)", "name"),
+    ("Second line", "details"),
+    ("Third line", "state"),
+)
+STATUS_DISPLAY_LABELS: dict[str, str] = {
+    value: label for label, value in STATUS_DISPLAY_CHOICES
+}
+ROTATION_INTERVAL_CHOICES: tuple[tuple[str, int], ...] = (
+    ("15 s", 15),
+    ("30 s", 30),
+    ("1 min", 60),
+    ("2 min", 120),
+    ("5 min", 300),
+)
+
+
+def _rotation_interval_options(current: int) -> list[tuple[str, int]]:
+    options = list(ROTATION_INTERVAL_CHOICES)
+    if all(value != current for _label, value in options):
+        options.append((f"{current} s", current))
+        options.sort(key=lambda item: item[1])
+    return options
+
+
+def _split_slot_source(value: str | None) -> tuple[str, str]:
+    text = str(value or "title")
+    if text.startswith(CUSTOM_PREFIX):
+        return "custom", text[len(CUSTOM_PREFIX):]
+    if valid_source(text):
+        return text, ""
+    return "title", ""
 
 
 def fmt_time(seconds: float | None) -> str:
@@ -208,6 +268,7 @@ class UiContext:
     cover_path: Path
     config: object | None = None
     idle_config: object | None = None
+    on_config_change: "Callable[[], None] | None" = None
     on_idle_change: "Callable[[], None] | None" = None
     on_buttons_change: "Callable[[], None] | None" = None
     webui: object | None = None
@@ -837,11 +898,122 @@ class AirPlayPresenceApp(App[None]):
         background: {ACCENT};
         color: #ffffff;
     }}
+
+    /* ---- presence lines & member list modal ---- */
+    PresenceConfigScreen {{
+        align: center middle;
+    }}
+    #presence-dialog {{
+        width: 94%;
+        max-width: 110;
+        height: 90%;
+        background: {CARD_BG};
+        border: round {ACCENT};
+        padding: 1 2;
+    }}
+    #presence-title {{
+        height: 1;
+        text-style: bold;
+        color: {ACCENT_SOFT};
+    }}
+    #presence-sub {{
+        height: auto;
+        color: {DIM};
+        padding-bottom: 1;
+    }}
+    #presence-dialog .card {{
+        width: 100%;
+        margin: 0 0 1 0;
+        border: round {LINE};
+    }}
+    #presence-dialog .field-label {{
+        height: 1;
+        color: {DIM};
+        padding: 0 1;
+    }}
+    #presence-dialog .field-label.dimmed {{
+        color: {FAINT};
+    }}
+    #presence-dialog Input, #presence-dialog Select {{
+        margin: 0 0 1 0;
+    }}
+    #presence-dialog .custom-input {{
+        margin: 0 0 1 2;
+    }}
+    #pres-preview {{
+        height: auto;
+        color: {DIM};
+        padding: 0 1 1 1;
+    }}
+    #pres-rot-list {{
+        height: auto;
+        margin: 0 0 1 0;
+    }}
+    .rot-row {{
+        height: 3;
+        align-vertical: middle;
+        padding: 0 1;
+        margin-bottom: 1;
+        background: #1b202c;
+        border: round {LINE};
+    }}
+    .rot-row.off {{
+        background: {SURFACE};
+    }}
+    .rot-cb {{
+        width: 1fr;
+        height: 1;
+        border: none;
+        padding: 0;
+        background: transparent;
+        color: {TEXT};
+    }}
+    .rot-row.off .rot-cb {{
+        color: {FAINT};
+    }}
+    .rot-live {{
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: {OK};
+        text-style: bold;
+    }}
+    .rot-btn {{
+        width: 5;
+        height: 1;
+        min-width: 3;
+        border: none;
+        margin-left: 1;
+        padding: 0 1;
+        background: #222838;
+        color: {TEXT};
+    }}
+    .rot-btn:hover {{
+        background: {ACCENT};
+        color: #ffffff;
+    }}
+    #presence-actions {{
+        height: 1;
+    }}
+    #presence-actions Button {{
+        height: 1;
+        min-width: 0;
+        border: none;
+        margin-right: 1;
+        padding: 0 2;
+        background: #222838;
+        color: {TEXT};
+    }}
+    #presence-actions Button:hover {{
+        background: {ACCENT};
+        color: #ffffff;
+    }}
     """
 
     BINDINGS = [
         Binding("q", "quit_app", "Quit", show=False),
         Binding("l", "toggle_logs", "Logs", show=False),
+        Binding("p", "presence_config", "Presence", show=False),
         Binding("c", "art_cache", "Art cache", show=False),
         Binding("i", "idle_presence", "Idle presence", show=False),
         Binding("b", "custom_buttons", "Buttons", show=False),
@@ -940,8 +1112,9 @@ class AirPlayPresenceApp(App[None]):
                     yield Static("", id="log-hint")
             with Horizontal(id="actions"):
                 yield Button("L  Logs", id="btn-log")
+                yield Button("P  Presence", id="btn-presence")
                 yield Button("C  Art cache", id="btn-art")
-                yield Button("I  Idle presence", id="btn-idle")
+                yield Button("I  Idle", id="btn-idle")
                 yield Button("B  Buttons", id="btn-buttons")
                 yield Button("W  Launch web UI", id="btn-web")
                 yield Button("X  Stop web UI", id="btn-web-stop")
@@ -1347,6 +1520,7 @@ class AirPlayPresenceApp(App[None]):
             idle_text, idle_style = "disabled — press I to set up", DIM
 
         buttons_text, buttons_style = self._buttons_status()
+        presence_text, presence_style = self._presence_status()
 
         rows_session: list[tuple[str, str, str | None]] = [
             ("uxplay", ux_text, ux_style),
@@ -1354,6 +1528,7 @@ class AirPlayPresenceApp(App[None]):
             ("discord", d_text, d_style),
             ("mpris", mp_text, mp_style),
             ("web ui", web_text, web_style),
+            ("presence lines", presence_text, presence_style),
             ("idle presence", idle_text, idle_style),
             ("custom buttons", buttons_text, buttons_style),
             ("cover file", self._cover_summary(), None),
@@ -1375,6 +1550,19 @@ class AirPlayPresenceApp(App[None]):
             return config.get()
         except Exception:
             return {}
+
+    def _presence_status(self) -> "tuple[str, str]":
+        mapping = self._presence_mapping()
+        if not mapping:
+            return "unavailable (no config)", f"dim {FAINT}"
+        if mapping.get("status_rotation"):
+            order = mapping.get("status_rotation_order") or []
+            interval = mapping.get("status_rotation_interval", 30)
+            if order:
+                return f"rotating {interval}s ({' → '.join(order)}) · P edits", OK
+            return f"rotation on (no lines checked) · P edits", WARN
+        display = mapping.get("status_display") or "state"
+        return f"member list: {display} — press P to edit", DIM
 
     def _buttons_summary(self, payload: dict) -> str:
         buttons = payload.get("buttons") or []
@@ -1433,7 +1621,7 @@ class AirPlayPresenceApp(App[None]):
         approve_label = "A  Start Discord"
         approve_visible = self.gated
         web_running = bool(webui is not None and getattr(webui, "enabled", True) and webui.running)
-        hint = "L logs · C art cache · I idle presence · B buttons · W web UI · Q quit"
+        hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · Q quit"
         if self.log_mode != "closed":
             hint = "↑↓ scroll · drag select + y copy · Y copy all · G follow · F full · L close"
 
@@ -1689,6 +1877,15 @@ class AirPlayPresenceApp(App[None]):
         except Exception:
             log.exception("could not open the art cache screen")
 
+    def action_presence_config(self) -> None:
+        if self.ctx.config is None:
+            self.notify("presence settings are unavailable (no config file)", severity="warning")
+            return
+        try:
+            self.push_screen(PresenceConfigScreen(self.ctx))
+        except Exception:
+            log.exception("could not open the presence settings screen")
+
     def action_idle_presence(self) -> None:
         if self.ctx.idle_config is None:
             self.notify("custom presence is unavailable (no config file)", severity="warning")
@@ -1853,6 +2050,8 @@ class AirPlayPresenceApp(App[None]):
         button_id = event.button.id or ""
         if button_id == "btn-log":
             self.action_toggle_logs()
+        elif button_id == "btn-presence":
+            self.action_presence_config()
         elif button_id == "btn-art":
             self.action_art_cache()
         elif button_id == "btn-idle":
@@ -1922,6 +2121,487 @@ class AirPlayPresenceApp(App[None]):
             self.set_focus(None)
 
 
+class PresenceConfigScreen(ModalScreen[None]):
+    """Editor for Discord presence lines and member-list display / rotation.
+
+    Mirrors the local web UI's "Discord presence lines" panel and reads/writes
+    the same ``PresenceConfig`` store so edits stay in sync in both directions.
+    """
+
+    BINDINGS = [
+        Binding("escape", "dismiss_screen", "Close", show=False),
+        Binding("ctrl+s", "save", "Save", show=False),
+    ]
+
+    def __init__(self, ctx: UiContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+        self._rot_order: list[str] = list(STATUS_DISPLAY_OPTIONS)
+        self._rot_rows: list[str] = list(STATUS_DISPLAY_OPTIONS)
+        self._seen_rev: int = -1
+        self._loaded_snapshot: dict | None = None
+        self._external_notice: bool = False
+        self._live_line: str | None = None
+
+    def _config(self):
+        return self.ctx.config
+
+    def _cfg(self) -> dict:
+        config = self._config()
+        if config is None:
+            return dict(DEFAULT_CONFIG)
+        try:
+            return config.get()
+        except Exception:
+            return dict(DEFAULT_CONFIG)
+
+    @staticmethod
+    def _clean_rot_order(raw) -> list[str]:
+        if not isinstance(raw, list):
+            return list(STATUS_DISPLAY_OPTIONS)
+        return list(dict.fromkeys(v for v in raw if v in STATUS_DISPLAY_OPTIONS))
+
+    @staticmethod
+    def _clean_interval(raw) -> int:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return max(ROTATION_MIN_INTERVAL, min(ROTATION_MAX_INTERVAL, raw))
+        return 30
+
+    def _compute_rot_rows(self) -> list[str]:
+        enabled = [v for v in self._rot_order if v in STATUS_DISPLAY_OPTIONS]
+        disabled = [v for v in STATUS_DISPLAY_OPTIONS if v not in enabled]
+        return enabled + disabled
+
+    def compose(self) -> ComposeResult:
+        cfg = self._cfg()
+        self._rot_order = self._clean_rot_order(cfg.get("status_rotation_order"))
+        self._rot_rows = self._compute_rot_rows()
+        display_val = cfg.get("status_display")
+        if display_val not in STATUS_DISPLAY_OPTIONS:
+            display_val = "state"
+        rot_enabled = bool(cfg.get("status_rotation"))
+        interval = self._clean_interval(cfg.get("status_rotation_interval"))
+
+        with VerticalScroll(id="presence-dialog"):
+            yield Label("Discord presence lines & member list", id="presence-title")
+            yield Static("", id="presence-sub")
+            with Vertical(classes="card"):
+                yield Label("Presence lines", classes="card-title")
+                for slot, label in PRESENCE_SLOT_LABELS:
+                    sel_val, custom_val = _split_slot_source(cfg.get(slot))
+                    yield Label(label, classes="field-label")
+                    yield Select(
+                        list(PRESENCE_FIELD_OPTIONS),
+                        value=sel_val,
+                        allow_blank=False,
+                        id=f"pres-slot-{slot}",
+                    )
+                    yield Input(
+                        value=custom_val,
+                        placeholder="Custom text",
+                        max_length=FIELD_LIMIT,
+                        id=f"pres-custom-{slot}",
+                        classes="custom-input",
+                    )
+                yield Static("", id="pres-preview")
+            with Vertical(classes="card"):
+                yield Label("Member list", classes="card-title")
+                yield Label(
+                    "Member list shows",
+                    classes="field-label",
+                    id="pres-status-display-label",
+                )
+                yield Select(
+                    list(STATUS_DISPLAY_CHOICES),
+                    value=display_val,
+                    allow_blank=False,
+                    id="pres-status-display",
+                )
+                yield Checkbox(
+                    "Rotate member-list line",
+                    value=rot_enabled,
+                    id="pres-rot-enable",
+                )
+                yield Label(
+                    "Rotation order (checked lines cycle top-to-bottom)",
+                    classes="field-label",
+                )
+                with Vertical(id="pres-rot-list"):
+                    for index in range(len(STATUS_DISPLAY_OPTIONS)):
+                        with Horizontal(classes="rot-row", id=f"pres-rot-row-{index}"):
+                            yield Checkbox("", id=f"pres-rot-cb-{index}", classes="rot-cb")
+                            yield Static("", id=f"pres-rot-live-{index}", classes="rot-live")
+                            yield Button("↑", id=f"pres-rot-up-{index}", classes="rot-btn")
+                            yield Button("↓", id=f"pres-rot-down-{index}", classes="rot-btn")
+                yield Label("Rotate every", classes="field-label")
+                yield Select(
+                    _rotation_interval_options(interval),
+                    value=interval,
+                    allow_blank=False,
+                    id="pres-rot-interval",
+                )
+            with Horizontal(id="presence-actions"):
+                yield Button("Save", id="pres-save", variant="primary")
+                yield Button("Reload", id="pres-reload")
+                yield Button("Close", id="pres-close")
+
+    def on_mount(self) -> None:
+        config = self._config()
+        self._seen_rev = int(getattr(config, "revision", 0)) if config is not None else 0
+        self._sync_custom_inputs()
+        self._sync_rotation_controls()
+        self._render_rot_rows()
+        self._loaded_snapshot = self._collect_raw()
+        self._refresh_status()
+        self.set_interval(0.5, self._poll_live)
+
+    # ------------------------------------------------------------ helpers
+    def _live_status_line(self) -> str | None:
+        try:
+            snap = self.ctx.state.snapshot()
+        except Exception:
+            return None
+        if not (snap.get("playing") or snap.get("paused")):
+            return None
+        line = snap.get("status_line")
+        return str(line) if line else None
+
+    def _sync_custom_inputs(self) -> None:
+        for slot in SLOTS:
+            try:
+                sel = self.query_one(f"#pres-slot-{slot}", Select)
+                inp = self.query_one(f"#pres-custom-{slot}", Input)
+                inp.display = str(sel.value) == "custom"
+            except Exception:
+                continue
+
+    def _sync_rotation_controls(self) -> None:
+        try:
+            rot_on = self.query_one("#pres-rot-enable", Checkbox).value
+            sel = self.query_one("#pres-status-display", Select)
+            sel.disabled = rot_on
+            lbl = self.query_one("#pres-status-display-label", Label)
+            lbl.set_class(rot_on, "dimmed")
+        except Exception:
+            return
+
+    def _render_rot_rows(self) -> None:
+        self._rot_rows = self._compute_rot_rows()
+        enabled_count = len(self._rot_order)
+        live = self._live_status_line()
+        self._live_line = live
+        for index, value in enumerate(self._rot_rows):
+            is_on = value in self._rot_order
+            label_text = STATUS_DISPLAY_LABELS.get(value, value)
+            if is_on:
+                label_text = f"{index + 1}. {label_text}"
+            try:
+                row = self.query_one(f"#pres-rot-row-{index}")
+                row.set_class(not is_on, "off")
+                cb = self.query_one(f"#pres-rot-cb-{index}", Checkbox)
+                with cb.prevent(Checkbox.Changed):
+                    cb.value = is_on
+                    cb.label = label_text
+                live_text = "SHOWING" if (live == value) else ""
+                self.query_one(f"#pres-rot-live-{index}", Static).update(live_text)
+                up_btn = self.query_one(f"#pres-rot-up-{index}", Button)
+                down_btn = self.query_one(f"#pres-rot-down-{index}", Button)
+                up_btn.disabled = (not is_on) or index == 0
+                down_btn.disabled = (not is_on) or index >= enabled_count - 1
+            except Exception:
+                log.debug("could not render rotation row %d", index, exc_info=True)
+
+    def _fill(self, cfg: dict) -> None:
+        try:
+            for slot in SLOTS:
+                sel_val, custom_val = _split_slot_source(cfg.get(slot))
+                sel = self.query_one(f"#pres-slot-{slot}", Select)
+                with sel.prevent(Select.Changed):
+                    sel.value = sel_val
+                inp = self.query_one(f"#pres-custom-{slot}", Input)
+                with inp.prevent(Input.Changed):
+                    inp.value = custom_val
+                inp.display = sel_val == "custom"
+
+            display_val = cfg.get("status_display")
+            if display_val not in STATUS_DISPLAY_OPTIONS:
+                display_val = "state"
+            sel_disp = self.query_one("#pres-status-display", Select)
+            with sel_disp.prevent(Select.Changed):
+                sel_disp.value = display_val
+
+            rot_cb = self.query_one("#pres-rot-enable", Checkbox)
+            with rot_cb.prevent(Checkbox.Changed):
+                rot_cb.value = bool(cfg.get("status_rotation"))
+
+            self._rot_order = self._clean_rot_order(cfg.get("status_rotation_order"))
+
+            interval = self._clean_interval(cfg.get("status_rotation_interval"))
+            sel_int = self.query_one("#pres-rot-interval", Select)
+            with sel_int.prevent(Select.Changed):
+                sel_int.set_options(_rotation_interval_options(interval))
+                sel_int.value = interval
+
+            self._sync_rotation_controls()
+            self._render_rot_rows()
+            self._loaded_snapshot = self._collect_raw()
+        except Exception:
+            log.debug("could not fill the presence config form", exc_info=True)
+
+    def _collect_raw(self) -> dict:
+        slots: dict[str, tuple[str, str]] = {}
+        for slot in SLOTS:
+            sel_val = str(self.query_one(f"#pres-slot-{slot}", Select).value)
+            custom_val = self.query_one(f"#pres-custom-{slot}", Input).value.strip()
+            slots[slot] = (sel_val, custom_val)
+        raw_interval = self.query_one("#pres-rot-interval", Select).value
+        interval = int(raw_interval) if isinstance(raw_interval, int) else 30
+        return {
+            "slots": slots,
+            "status_display": str(self.query_one("#pres-status-display", Select).value),
+            "status_rotation": bool(self.query_one("#pres-rot-enable", Checkbox).value),
+            "status_rotation_order": list(self._rot_order),
+            "status_rotation_interval": max(
+                ROTATION_MIN_INTERVAL, min(ROTATION_MAX_INTERVAL, interval)
+            ),
+        }
+
+    def _is_dirty(self) -> bool:
+        if self._loaded_snapshot is None:
+            return False
+        try:
+            return self._collect_raw() != self._loaded_snapshot
+        except Exception:
+            return False
+
+    def _build_mapping(self) -> tuple[dict | None, list[str]]:
+        raw = self._collect_raw()
+        problems: list[str] = []
+        mapping: dict = {}
+        slot_titles = dict(PRESENCE_SLOT_LABELS)
+        for slot in SLOTS:
+            sel_val, custom_val = raw["slots"][slot]
+            if sel_val == "custom":
+                if not custom_val:
+                    problems.append(f"{slot_titles[slot]}: custom text cannot be blank")
+                    continue
+                value = f"{CUSTOM_PREFIX}{custom_val}"
+            else:
+                value = sel_val
+            if not valid_source(value):
+                problems.append(f"{slot_titles[slot]}: invalid source")
+                continue
+            mapping[slot] = value
+        display = raw["status_display"]
+        if display not in STATUS_DISPLAY_OPTIONS:
+            problems.append("invalid member-list line")
+        else:
+            mapping["status_display"] = display
+        mapping["status_rotation"] = bool(raw["status_rotation"])
+        mapping["status_rotation_order"] = self._clean_rot_order(
+            raw["status_rotation_order"]
+        )
+        mapping["status_rotation_interval"] = self._clean_interval(
+            raw["status_rotation_interval"]
+        )
+        if problems:
+            return None, problems
+        return mapping, []
+
+    def _track_meta(self) -> dict:
+        try:
+            snap = self.ctx.state.snapshot()
+        except Exception:
+            snap = {}
+        if snap.get("title"):
+            return {
+                "title": snap.get("title") or "",
+                "artist": snap.get("artist") or "",
+                "album": snap.get("album") or "",
+                "album artist": snap.get("artist") or "",
+                "genre": "",
+            }
+        return {
+            "title": "Sample Track",
+            "artist": "Sample Artist",
+            "album": "Sample Album",
+            "album artist": "Sample Artist",
+            "genre": "Electronic",
+        }
+
+    def _refresh_status(self) -> None:
+        config = self._config()
+        path = str(getattr(config, "path", "")) if config is not None else ""
+        try:
+            rot_on = self.query_one("#pres-rot-enable", Checkbox).value
+            display = str(self.query_one("#pres-status-display", Select).value)
+        except Exception:
+            return
+        if rot_on:
+            if self._rot_order:
+                mode = f"rotation: {' → '.join(self._rot_order)}"
+            else:
+                mode = "rotation enabled (no lines checked — falls back to static)"
+        else:
+            mode = f"member list: {display}"
+        sub_parts = [mode]
+        if path:
+            sub_parts.append(path)
+        if self._external_notice:
+            sub_parts.append("updated externally — press Reload to sync")
+        self.query_one("#presence-sub", Static).update(
+            Text("  ·  ".join(sub_parts), style=WARN if self._external_notice else FAINT)
+        )
+
+        mapping, problems = self._build_mapping()
+        if problems:
+            self.query_one("#pres-preview", Static).update(
+                Text("  ·  ".join(problems), style=WARN)
+            )
+            return
+        assert mapping is not None
+        meta = self._track_meta()
+        preview_parts = []
+        for idx, slot in enumerate(SLOTS, start=1):
+            resolved = slot_value(mapping.get(slot), meta) or "(empty)"
+            preview_parts.append(f"L{idx}: {resolved}")
+        self.query_one("#pres-preview", Static).update(
+            Text("Preview: " + "  |  ".join(preview_parts), style=DIM)
+        )
+
+    def _poll_live(self) -> None:
+        live = self._live_status_line()
+        if live != self._live_line:
+            self._render_rot_rows()
+        config = self._config()
+        if config is None:
+            return
+        rev = int(getattr(config, "revision", 0))
+        if rev != self._seen_rev:
+            if not self._is_dirty():
+                self._fill(config.get())
+                self._seen_rev = rev
+                self._external_notice = False
+                self._refresh_status()
+            elif not self._external_notice:
+                self._external_notice = True
+                self._refresh_status()
+
+    def _notify_change(self) -> None:
+        callback = self.ctx.on_config_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            log.exception("presence config refresh callback failed")
+
+    # ------------------------------------------------------------ actions
+    def action_dismiss_screen(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        mapping, problems = self._build_mapping()
+        if problems or mapping is None:
+            self.app.notify(
+                "could not save: " + "; ".join(problems or ["invalid values"]),
+                severity="error",
+            )
+            self._refresh_status()
+            return
+        saved = config.set(mapping)
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
+        self._fill(saved)
+        self._refresh_status()
+        self._notify_change()
+        self.app.notify("Discord presence settings saved", timeout=3)
+
+    def action_reload(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
+        self._fill(config.get())
+        self._refresh_status()
+        self.app.notify("reloaded presence settings", timeout=2)
+
+    def _move_rot(self, index: int, delta: int) -> None:
+        target = index + delta
+        if not (0 <= index < len(self._rot_order) and 0 <= target < len(self._rot_order)):
+            return
+        self._rot_order[index], self._rot_order[target] = (
+            self._rot_order[target],
+            self._rot_order[index],
+        )
+        self._render_rot_rows()
+        self._refresh_status()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        sid = event.select.id or ""
+        if sid.startswith("pres-slot-"):
+            slot = sid[len("pres-slot-"):]
+            self._sync_custom_inputs()
+            if str(event.value) == "custom":
+                try:
+                    inp = self.query_one(f"#pres-custom-{slot}", Input)
+                    if not inp.value.strip():
+                        inp.focus()
+                except Exception:
+                    pass
+            self._refresh_status()
+        elif sid in ("pres-status-display", "pres-rot-interval"):
+            self._refresh_status()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if (event.input.id or "").startswith("pres-custom-"):
+            self._refresh_status()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        cid = event.checkbox.id or ""
+        if cid == "pres-rot-enable":
+            self._sync_rotation_controls()
+            self._refresh_status()
+        elif cid.startswith("pres-rot-cb-"):
+            try:
+                index = int(cid[len("pres-rot-cb-"):])
+            except ValueError:
+                return
+            if not (0 <= index < len(self._rot_rows)):
+                return
+            val = self._rot_rows[index]
+            if event.value:
+                if val not in self._rot_order:
+                    self._rot_order.append(val)
+            else:
+                self._rot_order = [v for v in self._rot_order if v != val]
+            self._render_rot_rows()
+            self._refresh_status()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id or ""
+        if button_id == "pres-save":
+            self.action_save()
+        elif button_id == "pres-reload":
+            self.action_reload()
+        elif button_id == "pres-close":
+            self.dismiss(None)
+        elif button_id.startswith("pres-rot-up-"):
+            try:
+                self._move_rot(int(button_id[len("pres-rot-up-"):]), -1)
+            except ValueError:
+                return
+        elif button_id.startswith("pres-rot-down-"):
+            try:
+                self._move_rot(int(button_id[len("pres-rot-down-"):]), 1)
+            except ValueError:
+                return
+
+
 class IdlePresenceScreen(ModalScreen[None]):
     """Editor for the easy-to-edit custom presence file (`idle-presence.conf`)."""
 
@@ -1933,6 +2613,9 @@ class IdlePresenceScreen(ModalScreen[None]):
     def __init__(self, ctx: UiContext) -> None:
         super().__init__()
         self.ctx = ctx
+        self._seen_rev: int = -1
+        self._loaded_snapshot: dict | None = None
+        self._external_notice: bool = False
 
     def _config(self):
         return self.ctx.idle_config
@@ -2006,23 +2689,57 @@ class IdlePresenceScreen(ModalScreen[None]):
                 yield Button("Close", id="idle-close")
 
     def on_mount(self) -> None:
+        config = self._config()
+        self._seen_rev = int(getattr(config, "revision", 0)) if config is not None else 0
+        self._loaded_snapshot = self._collect()
         self._refresh_status()
+        self.set_interval(0.5, self._poll_external)
 
     # ------------------------------------------------------------ helpers
     def _fill(self, cfg: dict) -> None:
         try:
-            self.query_one("#idle-type", Select).value = cfg.get(
-                "activity_type", "listening"
-            )
+            sel_type = self.query_one("#idle-type", Select)
+            with sel_type.prevent(Select.Changed):
+                sel_type.value = cfg.get("activity_type", "listening")
             for key in ("name", "details", "state", "large_text", "image"):
-                self.query_one(f"#idle-{key}", Input).value = str(cfg.get(key) or "")
-            self.query_one("#idle-status_display", Select).value = cfg.get(
-                "status_display", "name"
-            )
-            self.query_one("#idle-enabled", Checkbox).value = bool(cfg.get("enabled"))
-            self.query_one("#idle-timer", Checkbox).value = bool(cfg.get("show_timer"))
+                inp = self.query_one(f"#idle-{key}", Input)
+                with inp.prevent(Input.Changed):
+                    inp.value = str(cfg.get(key) or "")
+            sel_disp = self.query_one("#idle-status_display", Select)
+            with sel_disp.prevent(Select.Changed):
+                sel_disp.value = cfg.get("status_display", "name")
+            cb_en = self.query_one("#idle-enabled", Checkbox)
+            with cb_en.prevent(Checkbox.Changed):
+                cb_en.value = bool(cfg.get("enabled"))
+            cb_tm = self.query_one("#idle-timer", Checkbox)
+            with cb_tm.prevent(Checkbox.Changed):
+                cb_tm.value = bool(cfg.get("show_timer"))
+            self._loaded_snapshot = self._collect()
         except Exception:
             log.debug("could not fill the custom presence form", exc_info=True)
+
+    def _is_dirty(self) -> bool:
+        if self._loaded_snapshot is None:
+            return False
+        try:
+            return self._collect() != self._loaded_snapshot
+        except Exception:
+            return False
+
+    def _poll_external(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        config.reload_if_changed()
+        rev = int(getattr(config, "revision", 0))
+        if rev != self._seen_rev:
+            if not self._is_dirty():
+                self._fill(config.get())
+                self._seen_rev = rev
+                self._external_notice = False
+            else:
+                self._external_notice = True
+        self._refresh_status()
 
     def _collect(self) -> dict:
         def text(key: str) -> str:
@@ -2059,8 +2776,11 @@ class IdlePresenceScreen(ModalScreen[None]):
         tunnel = self.ctx.tunnel
         ready = bool(tunnel is not None and tunnel.ready)
         detail = "tunnel ready" if ready else "tunnel not ready yet"
+        sub = f"{config.path}  ·  {detail}"
+        if self._external_notice:
+            sub += "  ·  updated externally — press Reload to sync"
         self.query_one("#idle-sub", Static).update(
-            Text(f"{config.path}  ·  {detail}", style=FAINT)
+            Text(sub, style=WARN if self._external_notice else FAINT)
         )
         self.query_one("#idle-image-status", Static).update(Text(status, style=DIM))
 
@@ -2086,6 +2806,8 @@ class IdlePresenceScreen(ModalScreen[None]):
         except ValueError:
             self.app.notify("could not save: invalid values", severity="error")
             return
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
         self._fill(config.get())
         self._refresh_status()
         self._notify_change()
@@ -2096,6 +2818,8 @@ class IdlePresenceScreen(ModalScreen[None]):
         if config is None:
             return
         config.reload_if_changed()
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
         self._fill(config.get())
         self._refresh_status()
         self.app.notify("reloaded from file", timeout=2)
@@ -2142,6 +2866,9 @@ class CustomButtonsScreen(ModalScreen[None]):
     def __init__(self, ctx: UiContext) -> None:
         super().__init__()
         self.ctx = ctx
+        self._seen_rev: int = -1
+        self._loaded_snapshot: dict | None = None
+        self._external_notice: bool = False
 
     def _config(self):
         return self.ctx.config
@@ -2210,25 +2937,66 @@ class CustomButtonsScreen(ModalScreen[None]):
                     yield Static("", classes="button-status", id=f"buttons-b{index}-status")
             with Horizontal(id="buttons-actions"):
                 yield Button("Save", id="buttons-save", variant="primary")
+                yield Button("Reload", id="buttons-reload")
                 yield Button("Close", id="buttons-close")
 
     def on_mount(self) -> None:
+        config = self._config()
+        self._seen_rev = int(getattr(config, "revision", 0)) if config is not None else 0
+        self._loaded_snapshot = self._collect()
         self._refresh_status()
+        self.set_interval(0.5, self._poll_external)
 
     # ------------------------------------------------------------ helpers
     def _fill(self, cfg: dict) -> None:
         try:
-            self.query_one("#buttons-enabled", Checkbox).value = bool(cfg.get("buttons_enabled"))
-            self.query_one("#buttons-on-music", Checkbox).value = bool(cfg.get("buttons_on_music"))
-            self.query_one("#buttons-on-idle", Checkbox).value = bool(cfg.get("buttons_on_idle"))
+            cb_en = self.query_one("#buttons-enabled", Checkbox)
+            with cb_en.prevent(Checkbox.Changed):
+                cb_en.value = bool(cfg.get("buttons_enabled"))
+            cb_m = self.query_one("#buttons-on-music", Checkbox)
+            with cb_m.prevent(Checkbox.Changed):
+                cb_m.value = bool(cfg.get("buttons_on_music"))
+            cb_i = self.query_one("#buttons-on-idle", Checkbox)
+            with cb_i.prevent(Checkbox.Changed):
+                cb_i.value = bool(cfg.get("buttons_on_idle"))
             slots = list(cfg.get("buttons") or [])
             for index in range(BUTTON_MAX_COUNT):
                 slot = slots[index] if index < len(slots) else dict(DEFAULT_BUTTON)
-                self.query_one(f"#buttons-b{index}-enabled", Checkbox).value = bool(slot.get("enabled"))
-                self.query_one(f"#buttons-b{index}-label", Input).value = str(slot.get("label") or "")
-                self.query_one(f"#buttons-b{index}-url", Input).value = str(slot.get("url") or "")
+                cb = self.query_one(f"#buttons-b{index}-enabled", Checkbox)
+                with cb.prevent(Checkbox.Changed):
+                    cb.value = bool(slot.get("enabled"))
+                lbl = self.query_one(f"#buttons-b{index}-label", Input)
+                with lbl.prevent(Input.Changed):
+                    lbl.value = str(slot.get("label") or "")
+                url = self.query_one(f"#buttons-b{index}-url", Input)
+                with url.prevent(Input.Changed):
+                    url.value = str(slot.get("url") or "")
+            self._loaded_snapshot = self._collect()
         except Exception:
             log.debug("could not fill the custom buttons form", exc_info=True)
+
+    def _is_dirty(self) -> bool:
+        if self._loaded_snapshot is None:
+            return False
+        try:
+            return self._collect() != self._loaded_snapshot
+        except Exception:
+            return False
+
+    def _poll_external(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        rev = int(getattr(config, "revision", 0))
+        if rev != self._seen_rev:
+            if not self._is_dirty():
+                self._fill(config.get())
+                self._seen_rev = rev
+                self._external_notice = False
+                self._refresh_status()
+            elif not self._external_notice:
+                self._external_notice = True
+                self._refresh_status()
 
     def _slot_from_widgets(self, index: int) -> dict:
         return {
@@ -2276,8 +3044,11 @@ class CustomButtonsScreen(ModalScreen[None]):
             scopes.append("idle")
         scope_text = " + ".join(scopes) if scopes else "no scope selected"
         state_text = "enabled" if enabled else "disabled"
+        sub = f"{state_text} · {scope_text}  ·  {path}"
+        if self._external_notice:
+            sub += "  ·  updated externally — press Reload to sync"
         self.query_one("#buttons-sub", Static).update(
-            Text(f"{state_text} · {scope_text}  ·  {path}", style=FAINT)
+            Text(sub, style=WARN if self._external_notice else FAINT)
         )
 
         meta = self._track_meta()
@@ -2334,10 +3105,22 @@ class CustomButtonsScreen(ModalScreen[None]):
         except ValueError:
             self.app.notify("could not save: invalid button values", severity="error")
             return
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
         self._fill(config.get())
         self._refresh_status()
         self._notify_change()
         self.app.notify("custom buttons saved", timeout=3)
+
+    def action_reload(self) -> None:
+        config = self._config()
+        if config is None:
+            return
+        self._seen_rev = int(getattr(config, "revision", 0))
+        self._external_notice = False
+        self._fill(config.get())
+        self._refresh_status()
+        self.app.notify("reloaded custom buttons", timeout=2)
 
     def on_input_changed(self, event) -> None:  # noqa: ANN001 - textual event
         if (event.input.id or "").startswith("buttons-b"):
@@ -2351,6 +3134,8 @@ class CustomButtonsScreen(ModalScreen[None]):
         button_id = event.button.id or ""
         if button_id == "buttons-save":
             self.action_save()
+        elif button_id == "buttons-reload":
+            self.action_reload()
         elif button_id == "buttons-close":
             self.dismiss(None)
 

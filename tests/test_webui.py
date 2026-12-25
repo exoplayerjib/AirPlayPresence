@@ -64,6 +64,8 @@ def test_webui_routes_art_and_config_preserves_buttons(tmp_path):
         st = json.loads(raw_state)
         assert st["title"] == "Neon"
         assert st["art"] == local_art.art_stamp()
+        rev_before = st["config_rev"]
+        idle_rev_before = st["idle_rev"]
 
         code, ctype, art = _get(f"{base}/art?t=123")
         assert code == 200 and ctype == "image/jpeg" and art == jpeg
@@ -90,6 +92,14 @@ def test_webui_routes_art_and_config_preserves_buttons(tmp_path):
         assert saved_cfg["buttons_enabled"] is True
         assert saved_cfg["buttons"][0]["label"] == "Link"
         assert "config" in events
+
+        # /state exposes bumped config_rev and idle_rev for live TUI <-> Web UI sync
+        idle_config.set({"enabled": True, "name": "Away"})
+        code, _, raw_state2 = _get(f"{base}/state")
+        assert code == 200
+        st2 = json.loads(raw_state2)
+        assert st2["config_rev"] > rev_before
+        assert st2["idle_rev"] > idle_rev_before
 
         # GET /idle-config works
         code, _, raw_idle = _get(f"{base}/idle-config")

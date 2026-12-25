@@ -251,26 +251,48 @@ function syncRotUi() {
   selD.disabled = on;
   selD.parentElement.style.opacity = on ? ".45" : "";
   rotEnable.checked = on;
-  rotInterval.value = String((cfg && cfg.status_rotation_interval) || 30);
+  const iv = String((cfg && cfg.status_rotation_interval) || 30);
+  if (![...rotInterval.options].some(o => o.value === iv)) {
+    const o = document.createElement("option");
+    o.value = iv; o.textContent = iv + " s";
+    rotInterval.appendChild(o);
+  }
+  rotInterval.value = iv;
 }
 async function saveRot(patch) {
   await postConfig({ ...cfg, ...patch });
   syncRotUi();
   renderRot();
+  markLive(lastStatusLine);
 }
 rotEnable.addEventListener("change", () => saveRot({ status_rotation: rotEnable.checked }));
 rotInterval.addEventListener("change", () => saveRot({ status_rotation_interval: parseInt(rotInterval.value, 10) }));
-(async () => {
-  try { cfg = await (await fetch("/config")).json(); } catch (e) { return; }
+let lastStatusLine = null;
+let lastConfigRev = null;
+let lastIdleRev = null;
+let idleDirty = false;
+let buttonsDirty = false;
+function applyConfig(data) {
+  cfg = data;
   for (const [slot, sel] of SLOTS) {
+    const inp = inputs[slot];
+    if (document.activeElement === inp) continue;
     const v = cfg[slot] || "title";
-    if (v.startsWith("custom:")) { el(sel).value = CUSTOM; inputs[slot].value = v.slice(7); inputs[slot].style.display = ""; }
-    else el(sel).value = v;
+    if (v.startsWith("custom:")) { el(sel).value = CUSTOM; inp.value = v.slice(7); inp.style.display = ""; }
+    else { el(sel).value = v; inp.style.display = "none"; }
   }
   selD.value = cfg.status_display || "state";
   syncRotUi();
-  renderRot();
-})();
+  if (!dragVal) renderRot();
+  markLive(lastStatusLine);
+}
+async function loadConfig() {
+  try {
+    const r = await fetch("/config");
+    if (r.ok) applyConfig(await r.json());
+  } catch (e) {}
+}
+loadConfig();
 function markLive(line) {
   [...rotList.children].forEach(li => {
     li.querySelector(".live").textContent = li.dataset.value === line ? "showing" : "";
@@ -282,10 +304,24 @@ function artFail(img) { if (!img.src.startsWith("data:")) img.src = BLANK; }
 async function tick() {
   try {
     const s = await (await fetch("/state")).json();
+    if (s.config_rev !== undefined) {
+      if (lastConfigRev !== null && s.config_rev !== lastConfigRev) {
+        loadConfig();
+        if (!buttonsDirty) buttonsLoad();
+      }
+      lastConfigRev = s.config_rev;
+    }
+    if (s.idle_rev !== undefined) {
+      if (lastIdleRev !== null && s.idle_rev !== lastIdleRev && !idleDirty) {
+        idleLoad();
+      }
+      lastIdleRev = s.idle_rev;
+    }
     const visible = s.playing || s.paused;
     el("idle").style.display = visible ? "none" : "block";
     el("now").style.display = visible ? "block" : "none";
-    markLive(visible ? s.status_line : null);
+    lastStatusLine = visible ? s.status_line : null;
+    markLive(lastStatusLine);
     if (!visible) return;
     el("paused").style.display = s.paused ? "block" : "none";
     // art always comes from uxplay's -ca file via the local /art endpoint:
@@ -369,6 +405,7 @@ function idlePreview(data) {
 }
 function idleFill(data) {
   idleData = data;
+  idleDirty = false;
   const c = (data && data.config) || {};
   el("idle-enabled").checked = !!c.enabled;
   el("idle-type").value = c.activity_type || "listening";
@@ -377,6 +414,12 @@ function idleFill(data) {
   el("idle-timer").checked = !!c.show_timer;
   el("idle-path").textContent = data && data.path ? "File: " + data.path : "";
   idlePreview(data);
+}
+for (const id of ["idle-enabled", "idle-type", "idle-name", "idle-details",
+                  "idle-state", "idle-large_text", "idle-image",
+                  "idle-status_display", "idle-timer"]) {
+  el(id).addEventListener("input", () => { idleDirty = true; });
+  el(id).addEventListener("change", () => { idleDirty = true; });
 }
 async function idleLoad() {
   try {
@@ -420,6 +463,7 @@ function buttonsCfgFromUi() {
   };
 }
 function buttonsFill(data) {
+  buttonsDirty = false;
   el("buttons-enabled").checked = !!(data && data.enabled);
   el("buttons-on-music").checked = !!(data && data.on_music);
   el("buttons-on-idle").checked = !!(data && data.on_idle);
@@ -476,8 +520,8 @@ async function buttonsSave() {
 for (const id of ["buttons-enabled", "buttons-on-music", "buttons-on-idle",
                   "buttons-b0-enabled", "buttons-b0-label", "buttons-b0-url",
                   "buttons-b1-enabled", "buttons-b1-label", "buttons-b1-url"]) {
-  el(id).addEventListener("input", buttonsValidate);
-  el(id).addEventListener("change", buttonsValidate);
+  el(id).addEventListener("input", () => { buttonsDirty = true; buttonsValidate(); });
+  el(id).addEventListener("change", () => { buttonsDirty = true; buttonsValidate(); });
 }
 el("buttons-save").addEventListener("click", buttonsSave);
 buttonsLoad();
@@ -703,8 +747,14 @@ def make_ui_server(
             if route in ("/", "/index.html"):
                 self._send(200, "text/html; charset=utf-8", PAGE.encode())
             elif route == "/state":
+                if idle_config is not None:
+                    idle_config.reload_if_changed()
                 snap = state.snapshot()
                 snap["art"] = art_stamp()
+                snap["config_rev"] = config.revision
+                snap["idle_rev"] = (
+                    idle_config.revision if idle_config is not None else 0
+                )
                 body = json.dumps(snap).encode()
                 self._send(200, "application/json", body)
             elif route == "/config":

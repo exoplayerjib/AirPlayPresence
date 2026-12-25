@@ -38,6 +38,7 @@ def test_presence_config_merge_on_save_and_clamping(tmp_path):
         "status_rotation_order": ["state", "state", "name", "bogus"],
     }))
     cfg = PresenceConfig(cfg_path)
+    rev0 = cfg.revision
     assert cfg.get()["status_rotation_interval"] == ROTATION_MAX_INTERVAL
     assert cfg.get()["status_rotation_order"] == ["state", "name"]
 
@@ -48,9 +49,11 @@ def test_presence_config_merge_on_save_and_clamping(tmp_path):
         "buttons": [{"enabled": True, "label": "Open", "url": "https://example.com"}],
     })
     assert cfg.get()["buttons_enabled"] is True
+    assert cfg.revision == rev0 + 1
 
     # Updating slots must NOT wipe stored buttons
     cfg.set({"details": "album", "status_rotation_interval": 1})
+    assert cfg.revision == rev0 + 2
     saved = cfg.get()
     assert saved["details"] == "album"
     assert saved["buttons_enabled"] is True
@@ -74,6 +77,7 @@ def test_normalize_buttons_config_rejects_bad_types():
 def test_idle_config_roundtrip_and_reload(tmp_path):
     idle_path = tmp_path / "idle-presence.conf"
     idle = IdlePresenceConfig(idle_path)
+    rev0 = idle.revision
     assert idle_path.exists()
     assert idle.get() == DEFAULT_IDLE_CONFIG
 
@@ -87,6 +91,7 @@ def test_idle_config_roundtrip_and_reload(tmp_path):
     })
     assert updated["enabled"] is True
     assert updated["activity_type"] == "playing"
+    assert idle.revision == rev0 + 1
 
     parsed = parse_idle_config(render_idle_config(updated))
     assert parsed == updated
@@ -103,3 +108,4 @@ def test_idle_config_roundtrip_and_reload(tmp_path):
     os.utime(idle_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
     assert idle.reload_if_changed() is True
     assert idle.get()["details"] == "Away"
+    assert idle.revision == rev0 + 2
