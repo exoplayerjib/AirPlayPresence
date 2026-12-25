@@ -40,6 +40,35 @@ cd AirPlayPresence
 
 `install.sh` installs the system packages (`uxplay`, GStreamer plugins, Avahi, `cloudflared`), opens the AirPlay firewall ports if `ufw` or `firewalld` is active, sets up the Python virtual environment and package, saves your Discord Application ID to `.client-id` (mode 600), and optionally installs a systemd user service. Run `./install.sh --help` for flags (`--yes`, `--client-id`, `--systemd`, `--skip-*`).
 
+### Container (Podman / Docker — Linux only)
+
+To avoid installing build tools, GStreamer plugins, Python dependencies, or `cloudflared` on the host, build and run the multi-stage [Dockerfile](Dockerfile) via `run-container.sh` (no `install.sh` needed):
+
+```bash
+git clone https://github.com/exoplayerjib/AirPlayPresence.git
+cd AirPlayPresence
+./run-container.sh YOUR_APPLICATION_ID
+```
+
+`run-container.sh` auto-detects `podman` or `docker` (override with `--runtime podman|docker`), initializes the UxPlay git submodule if needed, builds `airplay-presence:local` on first run, stores your Discord Application ID in `.client-id` (mode 600), and handles host setup automatically:
+
+- **Networking & mDNS**: uses `--network=host` and mounts `/run/avahi-daemon/socket` + `/run/dbus/system_bus_socket` when host Avahi is running; if Avahi isn't detected on the host, it automatically builds with UxPlay's built-in `mdnsd` (`--use-avahi` / `--use-mdnsd` to override).
+- **Host firewall**: on first run, checks whether `ufw` or `firewalld` is active and prompts (using `sudo` only if needed and approved) to open the AirPlay ports (`--skip-firewall` to bypass, `--check-firewall` to re-run).
+- **Audio, Discord IPC & MPRIS**: mounts `$XDG_RUNTIME_DIR` (PipeWire, PulseAudio, native/Flatpak/Snap Discord IPC, and session D-Bus; falls back to `/dev/snd` for ALSA).
+- **Persistence**: mounts `~/.config/airplay-presence` (`config.json` / `idle-presence.conf`) and `.run/` (DEBUG log).
+- **Web UI**: `--no-browser` is passed automatically inside the container; press `W` in the TUI (or pass `-- --web-ui`) and open `http://127.0.0.1:8080` in your host browser.
+
+Common container commands:
+
+```bash
+./run-container.sh                            # interactive TUI using stored .client-id
+./run-container.sh -d -- --web-ui             # run headless in the background
+./run-container.sh --build -- --itunes-art    # rebuild image and pass extra app flags
+./run-container.sh -- --dry-run               # test without Discord
+```
+
+For Compose-managed background runs, see [compose.yaml](compose.yaml) (`UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build`).
+
 ### Manual install
 
 #### 1. Install build tools, GStreamer, and Avahi
