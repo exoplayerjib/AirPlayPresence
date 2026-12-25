@@ -50,7 +50,7 @@ cd AirPlayPresence
 ./run-container.sh YOUR_APPLICATION_ID
 ```
 
-`run-container.sh` auto-detects `podman` or `docker` (override with `--runtime podman|docker`), initializes the UxPlay git submodule if needed, builds `airplay-presence:local` on first run, stores your Discord Application ID in `.client-id` (mode 600), and handles host setup automatically:
+`run-container.sh` auto-detects `podman` or `docker` (override with `--runtime podman|docker`), initializes the UxPlay git submodule if needed, builds `airplay-presence:local` on first run, automatically rebuilds whenever image inputs (`Dockerfile`, `pyproject.toml`, `CMakeLists.txt`, `src/`, `native/`, `third_party/uxplay/`, or build flags) change (pass `--no-build` to skip), stores your Discord Application ID in `.client-id` (mode 600), and handles host setup automatically:
 
 - **Networking & mDNS**: uses `--network=host` and mounts `/run/avahi-daemon/socket` + `/run/dbus/system_bus_socket` when host Avahi is running; if Avahi isn't detected on the host, it automatically builds with UxPlay's built-in `mdnsd` (`--use-avahi` / `--use-mdnsd` to override).
 - **Host firewall**: on first run, checks whether `ufw` or `firewalld` is active and prompts (using `sudo` only if needed and approved) to open the AirPlay ports (`--skip-firewall` to bypass, `--check-firewall` to re-run).
@@ -61,9 +61,10 @@ cd AirPlayPresence
 Common container commands:
 
 ```bash
-./run-container.sh                            # interactive TUI using stored .client-id
+./run-container.sh                            # interactive TUI (auto-rebuilds if sources changed)
+./run-container.sh --no-build                 # reuse the existing image without checking for changes
 ./run-container.sh -d -- --web-ui             # run headless in the background
-./run-container.sh --build -- --itunes-art    # rebuild image and pass extra app flags
+./run-container.sh --build -- --itunes-art    # force rebuild image and pass extra app flags
 ./run-container.sh -- --dry-run               # test without Discord
 ```
 

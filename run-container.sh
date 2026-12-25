@@ -5,7 +5,8 @@
 #   ./run-container.sh                      - use stored .client-id / $DISCORD_CLIENT_ID
 #   ./run-container.sh <CLIENT_ID>          - store client ID in .client-id and run
 #   ./run-container.sh --client-id <ID>     - same as above
-#   ./run-container.sh --build              - rebuild the container image before running
+#   ./run-container.sh --build              - force rebuild of the container image before running
+#   ./run-container.sh --no-build           - skip auto-rebuild check and reuse existing image
 #   ./run-container.sh --build-only         - build the container image and exit
 #   ./run-container.sh -d                   - run detached in the background (--no-tui)
 #   ./run-container.sh -- <app args>        - pass extra flags to airplay_presence
@@ -14,7 +15,8 @@
 #   --runtime podman|docker   Choose container runtime (default: auto-detect, podman first)
 #   --image NAME              Container image tag (default: airplay-presence:local)
 #   --container-name NAME     Container name (default: airplay-presence)
-#   --build                   Rebuild image even if it already exists
+#   --build                   Force rebuild even if no container build inputs changed
+#   --no-build                Skip automatic rebuild check and run the existing image
 #   --build-only              Build image and exit without starting the container
 #   --use-avahi               Force host Avahi mDNS (USE_DNS_SD=ON)
 #   --use-mdnsd               Force UxPlay's built-in mdnsd (USE_DNS_SD=OFF)
@@ -35,8 +37,11 @@ RUNTIME="${CONTAINER_RUNTIME:-}"
 IMAGE="${AIRPLAY_IMAGE:-airplay-presence:local}"
 CONTAINER_NAME="airplay-presence"
 FORCE_BUILD=0
+NO_BUILD=0
 BUILD_ONLY=0
+BUILD_HASH_LABEL="org.airplay-presence.build-hash"
 DNS_SD_MODE="auto"    # auto | avahi | mdnsd
+AUTO_MDNSD_NOTE=0
 INCLUDE_CLOUDFLARED="1"
 SKIP_FIREWALL=0
 FORCE_FIREWALL_CHECK=0
@@ -44,7 +49,7 @@ DETACH=0
 MOUNT_MPRIS_BUS=1
 
 usage() {
-    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 token=""
@@ -68,6 +73,8 @@ while [[ $# -gt 0 ]]; do
             CONTAINER_NAME=${1#*=}; shift ;;
         --build)
             FORCE_BUILD=1; shift ;;
+        --no-build)
+            NO_BUILD=1; shift ;;
         --build-only)
             FORCE_BUILD=1; BUILD_ONLY=1; shift ;;
         --use-avahi)
@@ -105,6 +112,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ $FORCE_BUILD -eq 1 && $NO_BUILD -eq 1 ]]; then
+    echo "error: --build/--build-only and --no-build cannot be combined" >&2
+    exit 1
+fi
+
 if [[ "$(uname -s)" != "Linux" ]]; then
     echo "error: AirPlayPresence containers require Linux (host networking, audio, and Discord IPC)." >&2
     exit 1
@@ -125,6 +137,7 @@ elif ! command -v "$RUNTIME" >/dev/null 2>&1; then
 fi
 
 resolve_use_dns_sd() {
+    AUTO_MDNSD_NOTE=0
     case "$DNS_SD_MODE" in
         avahi)
             USE_DNS_SD="ON" ;;
@@ -135,7 +148,7 @@ resolve_use_dns_sd() {
                 USE_DNS_SD="ON"
             else
                 USE_DNS_SD="OFF"
-                echo "host avahi-daemon socket not detected; building with built-in mdnsd (--use-avahi to override)"
+                AUTO_MDNSD_NOTE=1
             fi ;;
     esac
 }
@@ -155,20 +168,81 @@ ensure_submodule() {
     exit 1
 }
 
+compute_build_hash() {
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    local inputs=()
+    local p
+    for p in Dockerfile pyproject.toml CMakeLists.txt README.md LICENSE native src third_party/uxplay; do
+        if [[ -e $p ]]; then
+            inputs+=("$p")
+        fi
+    done
+    {
+        printf 'USE_DNS_SD=%s\nINCLUDE_CLOUDFLARED=%s\n' "$USE_DNS_SD" "$INCLUDE_CLOUDFLARED"
+        if [[ ${#inputs[@]} -gt 0 ]]; then
+            find "${inputs[@]}" \
+                \( \( -name '__pycache__' -o -name '.git' -o -name '.github' -o -name '*.egg-info' \) -prune \) -o \
+                \( -type f ! -name '*.pyc' ! -name '*.pyo' ! -name '*.so' -print0 \) \
+                | LC_ALL=C sort -z \
+                | xargs -0 -r sha256sum
+        fi
+    } | sha256sum | awk '{print $1}'
+}
+
+image_build_hash() {
+    "$RUNTIME" image inspect \
+        --format "{{if and .Config .Config.Labels}}{{index .Config.Labels \"$BUILD_HASH_LABEL\"}}{{end}}" \
+        "$IMAGE" 2>/dev/null || true
+}
+
 build_image() {
     ensure_submodule
     resolve_use_dns_sd
+    if [[ $AUTO_MDNSD_NOTE -eq 1 ]]; then
+        echo "host avahi-daemon socket not detected; building with built-in mdnsd (--use-avahi to override)"
+    fi
+    local build_hash=""
+    build_hash="$(compute_build_hash || true)"
+    local label_args=()
+    if [[ -n $build_hash ]]; then
+        label_args=(--label "${BUILD_HASH_LABEL}=${build_hash}")
+    fi
     echo "building $IMAGE with $RUNTIME (USE_DNS_SD=$USE_DNS_SD, INCLUDE_CLOUDFLARED=$INCLUDE_CLOUDFLARED) ..."
     "$RUNTIME" build \
         --build-arg "USE_DNS_SD=$USE_DNS_SD" \
         --build-arg "INCLUDE_CLOUDFLARED=$INCLUDE_CLOUDFLARED" \
+        "${label_args[@]}" \
         -t "$IMAGE" \
         -f Dockerfile \
         .
 }
 
-if [[ $FORCE_BUILD -eq 1 ]] || ! "$RUNTIME" image inspect "$IMAGE" >/dev/null 2>&1; then
+resolve_use_dns_sd
+
+image_exists=0
+if "$RUNTIME" image inspect "$IMAGE" >/dev/null 2>&1; then
+    image_exists=1
+fi
+
+if [[ $NO_BUILD -eq 1 ]]; then
+    if [[ $image_exists -eq 0 ]]; then
+        echo "error: image '$IMAGE' does not exist and --no-build was specified" >&2
+        echo "  build it first: ./run-container.sh --build-only" >&2
+        exit 1
+    fi
+elif [[ $FORCE_BUILD -eq 1 || $image_exists -eq 0 ]]; then
     build_image
+else
+    current_hash="$(compute_build_hash || true)"
+    stored_hash="$(image_build_hash)"
+    if [[ -n $current_hash && $current_hash != "$stored_hash" ]]; then
+        if [[ -z $stored_hash || $stored_hash == "<no value>" ]]; then
+            echo "image $IMAGE has no build fingerprint; rebuilding (pass --no-build to skip) ..."
+        else
+            echo "changes detected in container build inputs; rebuilding $IMAGE (pass --no-build to skip) ..."
+        fi
+        build_image
+    fi
 fi
 
 if [[ $BUILD_ONLY -eq 1 ]]; then
