@@ -1,0 +1,17 @@
+.git/
+.venv/
+.run/
+.client-id
+.pytest_cache/
+.project/
+.agents/
+AI-OUTPUT/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.egg-info/
+third_party/uxplay/.git
+third_party/uxplay/.github

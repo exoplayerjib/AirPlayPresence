@@ -1,0 +1,54 @@
+# Compose definition for running AirPlayPresence in the background (Docker or Podman).
+#
+# Quick start (Docker):
+#   UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build
+#
+# Quick start (rootless Podman):
+#   Uncomment `userns_mode: keep-id` below (Docker does not support keep-id), or
+#   run `./run-container.sh -d -- --web-ui` which handles Podman and Docker automatically.
+#
+#   XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+#   DISCORD_CLIENT_ID=YOUR_APP_ID \
+#   podman compose up -d --build
+
+services:
+  airplay-presence:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Set USE_DNS_SD=OFF to compile UxPlay's built-in mdnsd instead of using host Avahi.
+        USE_DNS_SD: "ON"
+        NO_MARCH_NATIVE: "ON"
+        INCLUDE_CLOUDFLARED: "1"
+    image: airplay-presence:local
+    container_name: airplay-presence
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    user: "${UID:-1000}:${GID:-1000}"
+    # Uncomment for rootless Podman so container UID matches host sockets:
+    # userns_mode: keep-id
+    security_opt:
+      - label=disable
+    environment:
+      DISCORD_CLIENT_ID: "${DISCORD_CLIENT_ID:?Set DISCORD_CLIENT_ID before running compose}"
+      XDG_RUNTIME_DIR: "${XDG_RUNTIME_DIR:-/run/user/1000}"
+      PIPEWIRE_RUNTIME_DIR: "${XDG_RUNTIME_DIR:-/run/user/1000}"
+      PULSE_SERVER: "${PULSE_SERVER:-unix:${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native}"
+      DBUS_SESSION_BUS_ADDRESS: "${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/1000}/bus}"
+    volumes:
+      # Audio (PipeWire/Pulse), Discord IPC (native/Flatpak/Snap), and session D-Bus (MPRIS)
+      - "${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}"
+      # Host Avahi mDNS registration (not needed if built with USE_DNS_SD=OFF)
+      - /run/avahi-daemon/socket:/run/avahi-daemon/socket
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      # Persistent presence configuration and DEBUG log
+      - "${XDG_CONFIG_HOME:-$HOME/.config}/airplay-presence:/home/airplay/.config/airplay-presence"
+      - ./.run:/app/.run
+    command:
+      - --no-tui
+      - --web-ui
+      - --no-browser
+      - --log
+      - /app/.run/airplay-presence.log
