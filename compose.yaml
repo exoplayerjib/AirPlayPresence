@@ -5,7 +5,7 @@
 #
 # Quick start (rootless Podman):
 #   Uncomment `userns_mode: keep-id` below (Docker does not support keep-id), or
-#   run `./run-container.sh -d -- --web-ui` which handles Podman and Docker automatically.
+#   run `./airplaypresence start -d -- --web-ui` which handles Podman and Docker automatically.
 #
 #   XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
 #   DISCORD_CLIENT_ID=YOUR_APP_ID \
@@ -47,7 +47,8 @@ services:
       - "${XDG_CONFIG_HOME:-$HOME/.config}/airplay-presence:/home/airplay/.config/airplay-presence"
       - ./.run:/app/.run
     command:
-      - --no-tui
+      - --daemon
+      - --allow-no-tunnel
       - --web-ui
       - --no-browser
       - --log

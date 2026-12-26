@@ -22,14 +22,24 @@ def _setup_logging(args, stdout_is_tty: bool):
     root.setLevel(logging.DEBUG)  # handlers enforce their own levels
     root.handlers.clear()
     ring = None
-    if not args.no_tui and stdout_is_tty:
+    daemon_mode = bool(getattr(args, "daemon", False))
+    if not args.no_tui and stdout_is_tty and not daemon_mode:
         try:
             import textual  # noqa: F401
         except ImportError:
             stdout_is_tty = False
     if not args.verbose:
         logging.getLogger("watchdog").setLevel(logging.INFO)
-    if not args.no_tui and stdout_is_tty:
+    if daemon_mode:
+        from .ui.ringlog import RingBufferHandler
+
+        ring = RingBufferHandler(level=level)
+        root.addHandler(ring)
+        console = logging.StreamHandler(sys.stderr)
+        console.setLevel(level)
+        console.setFormatter(fmt)
+        root.addHandler(console)
+    elif not args.no_tui and stdout_is_tty:
         from .ui.ringlog import RingBufferHandler
 
         ring = RingBufferHandler(level=level)
@@ -76,15 +86,97 @@ def _attach_log_file(args) -> None:
     log.info("log file: %s (DEBUG level; exceptions and payloads included)", path)
 
 
+def _run_wait(args) -> int:
+    from .ipc import ControlClient
+
+    client = ControlClient(args.socket)
+    try:
+        return 0 if client.wait_ready(args.timeout) else 1
+    finally:
+        client.close()
+
+
+def _run_attach(args) -> int:
+    from .ipc import ControlClient, DaemonUnavailableError, RemoteUiSession
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("error: attach requires an interactive terminal (TTY).", file=sys.stderr)
+        return 1
+
+    client = ControlClient(args.socket)
+    try:
+        if args.wait > 0 and not client.wait_ready(args.wait):
+            print(
+                f"error: AirPlayPresence daemon did not become ready within {args.wait:g}s.",
+                file=sys.stderr,
+            )
+            return 1
+        session = RemoteUiSession(client)
+        try:
+            session.connect()
+        except DaemonUnavailableError:
+            print(
+                "AirPlayPresence is not running (could not connect to control socket).",
+                file=sys.stderr,
+            )
+            return 1
+
+        root = logging.getLogger()
+        root.handlers.clear()
+        root.addHandler(logging.NullHandler())
+
+        from .ui import tui
+
+        app = tui.AirPlayPresenceApp(session.build_ui_context())
+
+        def _detach_on_signal(signum, frame) -> None:
+            app.detached = True
+            try:
+                app.action_detach_ui()
+            except RuntimeError:
+                pass
+
+        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                signal.signal(sig, _detach_on_signal)
+
+        app.run()
+        if app.fatal_error is not None:
+            print(f"error: terminal UI failed: {app.fatal_error}", file=sys.stderr)
+            return 1
+        if app.quit_requested:
+            client.wait_closed(timeout=5.0)
+            print("AirPlayPresence stopped.")
+        elif session.daemon_stopped:
+            print("AirPlayPresence stopped.")
+        else:
+            print(
+                "Detached — AirPlayPresence is still running in the background.\n"
+                "  Attach: airplaypresence attach\n"
+                "  Stop:   airplaypresence stop"
+            )
+        return 0
+    finally:
+        client.close()
+
+
 def main() -> int:
     args = parse_args()
+    command = getattr(args, "command", "run")
+    if command == "wait":
+        return _run_wait(args)
+    if command == "attach":
+        return _run_attach(args)
+
+    daemon_mode = bool(getattr(args, "daemon", False))
     stdout_is_tty = False
     try:
         stdout_is_tty = sys.stdout.isatty()
     except Exception:
         pass
     ring = _setup_logging(args, stdout_is_tty)
-    tui_planned = ring is not None
+    tui_planned = (not args.no_tui) if daemon_mode else (ring is not None)
 
     container = AppContainer.from_args(args, tui_planned=tui_planned)
 
@@ -96,6 +188,24 @@ def main() -> int:
 
     if not container.start():
         return 1
+
+    control_server = None
+    if daemon_mode:
+        from .ipc import ControlServer
+
+        control_server = ControlServer(
+            args.control_socket,
+            container,
+            ring,
+            dry_run=args.dry_run,
+            verbose=args.verbose,
+        )
+        try:
+            control_server.start()
+        except Exception as exc:
+            log.error("failed to start control socket: %s", exc)
+            container.shutdown()
+            return 1
 
     def fallback_logging() -> None:
         level = logging.DEBUG if args.verbose else logging.INFO
@@ -118,7 +228,12 @@ def main() -> int:
 
     ui_error: list[BaseException] = []
     try:
-        if tui_planned:
+        if daemon_mode:
+            log.info("daemon ready (control socket: %s)", args.control_socket)
+            while not container.stop_event.is_set():
+                time.sleep(0.5)
+                container.check_airplay_alive()
+        elif tui_planned:
             try:
                 from .ui import tui
 
@@ -151,10 +266,10 @@ def main() -> int:
                     raise app.fatal_error
             except Exception as exc:
                 ui_error.append(exc)
-        if tui_planned and ui_error:
+        if not daemon_mode and tui_planned and ui_error:
             fallback_logging()
             log.error("terminal UI failed: %s", ui_error[-1], exc_info=ui_error[-1])
-        if not tui_planned or ui_error:
+        if not daemon_mode and (not tui_planned or ui_error):
             if container.gate_discord and not container.bridge.activated:
                 log.warning(
                     "no terminal UI available to approve the tunnel wait; "
@@ -164,10 +279,12 @@ def main() -> int:
             while not container.stop_event.is_set():
                 time.sleep(0.5)
                 container.check_airplay_alive()
-        elif container.failed.is_set() or container.crashed.is_set():
+        elif not daemon_mode and (container.failed.is_set() or container.crashed.is_set()):
             fallback_logging()
             dump_recent_log()
     finally:
+        if control_server is not None:
+            control_server.shutdown()
         container.shutdown()
     return 1 if (container.failed.is_set() or container.crashed.is_set() or ui_error) else 0
 

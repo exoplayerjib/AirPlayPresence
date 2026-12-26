@@ -278,6 +278,8 @@ class UiContext:
     stop_event: threading.Event | None = None
     activate_discord: "Callable[[str], bool] | None" = None
     on_tick: "Callable[[], None] | None" = None
+    on_quit: "Callable[[], None] | None" = None
+    detachable: bool = False
     dry_run: bool = False
     verbose: bool = False
 
@@ -1012,6 +1014,7 @@ class AirPlayPresenceApp(App[None]):
 
     BINDINGS = [
         Binding("q", "quit_app", "Quit", show=False),
+        Binding("d", "detach_ui", "Detach", show=False),
         Binding("l", "toggle_logs", "Logs", show=False),
         Binding("p", "presence_config", "Presence", show=False),
         Binding("c", "art_cache", "Art cache", show=False),
@@ -1054,6 +1057,8 @@ class AirPlayPresenceApp(App[None]):
         self._statics: dict[str, str] = {}
         self._ready_seen_gen = -1
         self._exit_requested = False
+        self.detached = False
+        self.quit_requested = False
 
     # ------------------------------------------------------------------ view
     def compose(self) -> ComposeResult:
@@ -1119,6 +1124,7 @@ class AirPlayPresenceApp(App[None]):
                 yield Button("W  Launch web UI", id="btn-web")
                 yield Button("X  Stop web UI", id="btn-web-stop")
                 yield Button("A  Start Discord", id="btn-approve", variant="warning")
+                yield Button("D  Detach", id="btn-detach")
                 yield Button("Q  Quit", id="btn-quit")
                 yield Static("", id="action-hint")
 
@@ -1620,14 +1626,18 @@ class AirPlayPresenceApp(App[None]):
 
         approve_label = "A  Start Discord"
         approve_visible = self.gated
+        detach_visible = bool(self.ctx.detachable)
         web_running = bool(webui is not None and getattr(webui, "enabled", True) and webui.running)
-        hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · Q quit"
+        if detach_visible:
+            hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · D detach · Q quit"
+        else:
+            hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · Q quit"
         if self.log_mode != "closed":
             hint = "↑↓ scroll · drag select + y copy · Y copy all · G follow · F full · L close"
 
         signature = (
             log_label, web_label, approve_label, approve_visible,
-            unread > 0, hint, web_running,
+            unread > 0, hint, web_running, detach_visible,
         )
         if signature == self._buttons_sig:
             return
@@ -1643,6 +1653,7 @@ class AirPlayPresenceApp(App[None]):
         approve = self.query_one("#btn-approve", Button)
         approve.label = approve_label
         approve.display = approve_visible
+        self.query_one("#btn-detach", Button).display = detach_visible
         self._set("#action-hint", hint)
 
     def _set_log_mode(self, mode: str) -> None:
@@ -1853,7 +1864,26 @@ class AirPlayPresenceApp(App[None]):
             return
 
     # -------------------------------------------------------------- actions
+    def action_detach_ui(self) -> None:
+        if not self.ctx.detachable or self._exit_requested:
+            return
+        self._exit_requested = True
+        self.detached = True
+        self.exit()
+
+    async def action_quit(self) -> None:
+        if self.ctx.detachable:
+            self.action_detach_ui()
+            return
+        await super().action_quit()
+
     def action_quit_app(self) -> None:
+        self.quit_requested = True
+        if self.ctx.on_quit is not None:
+            try:
+                self.ctx.on_quit()
+            except Exception:
+                log.exception("quit callback failed")
         self._quit_now()
 
     def action_toggle_logs(self) -> None:
@@ -2064,6 +2094,8 @@ class AirPlayPresenceApp(App[None]):
             self.action_stop_webui()
         elif button_id == "btn-approve" or button_id == "banner-start":
             self.action_approve_discord()
+        elif button_id == "btn-detach":
+            self.action_detach_ui()
         elif button_id == "btn-quit":
             self.action_quit_app()
         elif button_id == "log-level":

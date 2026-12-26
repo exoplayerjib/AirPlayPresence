@@ -28,29 +28,23 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for tunnel-served cover art (no Cloudflare account or domain needed)
 - The **Discord desktop app** running on the same machine
 
-## Install
+## Install & Run (Container — Linux)
 
-### Quick install (recommended)
-
-```bash
-git clone https://github.com/exoplayerjib/AirPlayPresence.git
-cd AirPlayPresence
-./install.sh
-```
-
-`install.sh` installs the system packages (`uxplay`, GStreamer plugins, Avahi, `cloudflared`), opens the AirPlay firewall ports if `ufw` or `firewalld` is active, sets up the Python virtual environment and package, saves your Discord Application ID to `.client-id` (mode 600), and optionally installs a systemd user service. Run `./install.sh --help` for flags (`--yes`, `--client-id`, `--systemd`, `--skip-*`).
-
-### Container (Podman / Docker — Linux only)
-
-To avoid installing build tools, GStreamer plugins, Python dependencies, or `cloudflared` on the host, build and run the multi-stage [Dockerfile](Dockerfile) via `run-container.sh` (no `install.sh` needed):
+AirPlayPresence runs in a Podman or Docker container managed by the `airplaypresence` launcher — no host build tools, GStreamer plugins, Python dependencies, or `cloudflared` required:
 
 ```bash
 git clone https://github.com/exoplayerjib/AirPlayPresence.git
 cd AirPlayPresence
-./run-container.sh YOUR_APPLICATION_ID
+./airplaypresence start YOUR_APPLICATION_ID
 ```
 
-`run-container.sh` auto-detects `podman` or `docker` (override with `--runtime podman|docker`), initializes the UxPlay git submodule if needed, builds `airplay-presence:local` on first run, automatically rebuilds whenever image inputs (`Dockerfile`, `pyproject.toml`, `CMakeLists.txt`, `src/`, `native/`, `third_party/uxplay/`, or build flags) change (pass `--no-build` to skip), stores your Discord Application ID in `.client-id` (mode 600), and handles host setup automatically:
+(Optional) Symlink it onto your `PATH` so you can run `airplaypresence` from any directory:
+
+```bash
+ln -s "$PWD/airplaypresence" ~/.local/bin/airplaypresence
+```
+
+`airplaypresence` auto-detects `podman` or `docker` (override with `--runtime podman|docker`), initializes the UxPlay git submodule if needed, builds `airplay-presence:local` on first run, automatically rebuilds whenever image inputs (`Dockerfile`, `pyproject.toml`, `CMakeLists.txt`, `src/`, `native/`, `third_party/uxplay/`, or build flags) change (pass `--no-build` to skip), stores your Discord Application ID in `.client-id` (mode 600), and handles host setup automatically:
 
 - **Networking & mDNS**: uses `--network=host` and mounts `/run/avahi-daemon/socket` + `/run/dbus/system_bus_socket` when host Avahi is running; if Avahi isn't detected on the host, it automatically builds with UxPlay's built-in `mdnsd` (`--use-avahi` / `--use-mdnsd` to override).
 - **Host firewall**: on first run, checks whether `ufw` or `firewalld` is active and prompts (using `sudo` only if needed and approved) to open the AirPlay ports (`--skip-firewall` to bypass, `--check-firewall` to re-run).
@@ -58,49 +52,28 @@ cd AirPlayPresence
 - **Persistence**: mounts `~/.config/airplay-presence` (`config.json` / `idle-presence.conf`) and `.run/` (DEBUG log).
 - **Web UI**: `--no-browser` is passed automatically inside the container; press `W` in the TUI (or pass `-- --web-ui`) and open `http://127.0.0.1:8080` in your host browser.
 
-Common container commands:
+### Daily workflow
+
+`airplaypresence start` runs the receiver as a background daemon and immediately attaches the terminal UI. Inside the TUI:
+
+- Press **`D`** (or click **`D  Detach`**) to return to your shell while AirPlayPresence keeps running in the background. `Ctrl+C`, `Ctrl+Q`, and closing the terminal window also detach safely.
+- Press **`Q`** (or click **`Q  Quit`**) to stop the daemon cleanly.
 
 ```bash
-./run-container.sh                            # interactive TUI (auto-rebuilds if sources changed)
-./run-container.sh --no-build                 # reuse the existing image without checking for changes
-./run-container.sh -d -- --web-ui             # run headless in the background
-./run-container.sh --build -- --itunes-art    # force rebuild image and pass extra app flags
-./run-container.sh -- --dry-run               # test without Discord
+airplaypresence start                         # start daemon in background and open TUI
+airplaypresence start -d -- --web-ui          # start silently in background (no TUI)
+airplaypresence attach                        # re-attach TUI to the running daemon
+airplaypresence status                        # check whether the daemon is running
+airplaypresence logs -f                       # follow daemon logs
+airplaypresence stop                          # stop the running daemon cleanly
+airplaypresence build                         # build/rebuild the container image only
+airplaypresence start --build -- --itunes-art # force rebuild and pass extra app flags
+airplaypresence start -- --dry-run            # test without Discord
 ```
 
-For Compose-managed background runs, see [compose.yaml](compose.yaml) (`UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build`).
+For Compose-managed background runs, see [compose.yaml](compose.yaml) (`UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build`). Containers started with Compose also run `--daemon` so `./airplaypresence attach` works against them.
 
-### Manual install
-
-#### 1. Install build tools, GStreamer, and Avahi
-
-```bash
-# Debian / Ubuntu / Raspberry Pi OS
-sudo apt install cmake g++ pkg-config libssl-dev libplist-dev \
-  libavahi-compat-libdnssd-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  avahi-daemon python3-dev \
-  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
-
-# Fedora
-sudo dnf install cmake gcc-c++ pkgconf-pkg-config openssl-devel libplist-devel \
-  avahi-compat-libdns_sd-devel gstreamer1-devel gstreamer1-plugins-base-devel \
-  avahi python3-devel \
-  gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad gstreamer1-libav
-
-# Arch
-sudo pacman -S cmake gcc pkgconf openssl libplist avahi \
-  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
-```
-
-If cloning manually, initialize the UxPlay submodule first:
-
-```bash
-git submodule update --init --recursive
-```
-
-If sound doesn't work afterwards, also install the audio plugin matching your setup (`gstreamer1.0-pipewire`, `gstreamer1.0-pulseaudio`, or `gstreamer1.0-alsa` on Debian-based systems).
-
-#### 2. Firewall (important!)
+### Firewall (important!)
 
 AirPlay needs several ports open, plus mDNS discovery — if the server doesn't show up on your phone, this is almost always the reason.
 
@@ -126,23 +99,7 @@ sudo firewall-cmd --reload
 
 Using a custom port with `--port N`? Open **TCP and UDP N, N+1, N+2** instead (e.g. `--port 35000` → 35000–35002).
 
-#### 3. Get AirPlayPresence
-
-```bash
-git clone https://github.com/exoplayerjib/AirplayPresence.git
-cd AirPlayPresence
-./run.sh YOUR_APPLICATION_ID
-```
-
-`run.sh` creates the virtualenv, installs the package (deps come from `pyproject.toml`), stores the token in `.client-id` (repo-local, gitignored, mode 600), and launches the app. Next time just:
-
-```bash
-./run.sh                     # uses the stored token
-DISCORD_CLIENT_ID=xxx ./run.sh   # or: from the environment
-./run.sh -- --dry-run            # extra CLI flags after --
-```
-
-#### 4. Create the Discord application (one-time)
+### Create the Discord application (one-time)
 
 1. Open <https://discord.com/developers/applications> → **New Application**.
 2. Pick a name (it appears as a fallback when the first presence line is empty).
@@ -150,13 +107,7 @@ DISCORD_CLIENT_ID=xxx ./run.sh   # or: from the environment
 
 No bot, no OAuth, no token needed.
 
-## Run
-
-```bash
-./run.sh                # token from .client-id / $DISCORD_CLIENT_ID, default parameters
-```
-
-(or directly: `.venv/bin/python -m airplay_presence --client-id YOUR_APPLICATION_ID`)
+## Using AirPlayPresence
 
 On your phone:
 
@@ -167,9 +118,9 @@ Discord updates within a couple of seconds — cover art, track, artist, album, 
 
 The terminal UI asks one question first: Discord presence stays **on hold** until the cover-art tunnel is reachable, so the first thing your friends see is never a broken cover. If the tunnel cannot come up (no `cloudflared`, blocked network), press **A** to start without it, or launch with `--allow-no-tunnel`. With the custom presence enabled, that activity fills Discord during the wait while real tracks stay staged.
 
-The web page is not opened automatically any more: press **W** in the terminal UI to start the server and open it, or pass `--web-ui` if you want it at launch (`--no-browser` to skip the browser tab).
+The web page is not opened automatically: press **W** in the terminal UI to start the server, or pass `-- --web-ui` if you want it at launch.
 
-Useful without Discord too: `--dry-run` runs everything except the Discord connection (no client ID required, no tunnel wait).
+Useful without Discord too: `airplaypresence start -- --dry-run` runs everything except the Discord connection (no client ID required, no tunnel wait).
 
 ## Terminal UI
 
@@ -195,7 +146,7 @@ In a terminal the app opens a Textual dashboard instead of the plain log. It ref
 - **Custom presence (I)** — edit the idle/paused/pre-tunnel activity: enable it, pick the activity type, fill the four lines, set an image (URL, Discord asset key, or local file), choose the member-list line and the optional elapsed timer. `Ctrl+S` saves, `Reload` re-reads the file from disk, and the same settings are in the web UI.
 - **Custom buttons (B)** — enable up to two Discord buttons, choose whether they show on the music presence and/or the custom idle presence, and give each a label (1–32 characters) and an `http(s)` link. The form previews the resolved label/link against the current track; `Ctrl+S` saves.
 - **Web UI (W / X)** — starts the local page and opens it in your browser; `X` stops the server again.
-- **Q** quits cleanly. Everything in the footer and toolbars is mouse-clickable.
+- **D** detaches the TUI and leaves the daemon running in the background (`airplaypresence attach` brings it back). **Q** quits and stops the daemon cleanly. Everything in the footer and toolbars is mouse-clickable.
 
 Use `--no-tui` for the classic streaming log (piping output, systemd journaling fell back automatically when stdout is not a terminal).
 
@@ -260,6 +211,8 @@ Use `--idle-config PATH` to keep the file somewhere else.
 | `--verbose` | — | Debug logging (includes all uxplay output) |
 | `--no-tui` | TUI on | Plain log output instead of the terminal UI (automatic when stdout is not a terminal) |
 | `--log [FILE]` | `.run/airplay-presence.log` | Also write the full DEBUG-level log to a file: every Discord payload with timers, track updates, cover-art pipeline internals, all uxplay output, and uncaught exceptions (default when the flag is bare) |
+| `--daemon` | off | Run headless in background mode with an in-memory log ring and Unix control socket for `attach`/`detach` |
+| `--control-socket PATH` | `/tmp/airplay-presence-control.sock` | Unix socket path for `--daemon` control RPC |
 | `--no-uxplay` | — | Attach to an already-running uxplay instead of spawning one |
 
 ## Run at login (systemd user service)
@@ -272,20 +225,21 @@ Description=AirPlayPresence (AirPlay to Discord Rich Presence)
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/AirPlayPresence/run.sh --no-tui --web-ui --no-browser
-Restart=on-failure
-RestartSec=5
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/AirPlayPresence/airplaypresence start -d -- --web-ui
+ExecStop=%h/AirPlayPresence/airplaypresence stop
 
 [Install]
 WantedBy=default.target
 ```
 
-(Adjust the paths if you cloned elsewhere. `--web-ui --no-browser` keeps the local page listening without a terminal; drop both flags if you do not want the web server at all. A headless run has no way to approve the tunnel wait, so it publishes to Discord immediately.)
+(Adjust the paths if you cloned elsewhere. Drop `-- --web-ui` if you do not want the local web UI running at boot. You can still attach with `airplaypresence attach` at any time.)
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now airplaypresence.service
-journalctl --user -u airplaypresence.service -f
+airplaypresence logs -f
 ```
 
 ## Troubleshooting

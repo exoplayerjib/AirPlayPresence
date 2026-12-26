@@ -252,3 +252,66 @@ async def test_tui_presence_modal_edits_lines_rotation_and_syncs_with_external_c
 
         await pilot.press("q")
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_tui_detach_button_and_quit_behavior(tmp_path):
+    # Default (non-detachable): #btn-detach hidden, D is a no-op, Q quits
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert app.query_one("#btn-detach").display is False
+        await pilot.press("d")
+        await pilot.pause()
+        assert app.detached is False
+        assert ctx.stop_event.is_set() is False
+        await pilot.press("q")
+        await pilot.pause()
+    assert app.quit_requested is True
+    assert ctx.stop_event.is_set() is True
+
+    # Detachable mode: #btn-detach visible, D detaches without stopping daemon
+    ctx2, _config2, _idle_config2, _state2 = _make_ctx(tmp_path)
+    quit_calls: list[str] = []
+    ctx2.detachable = True
+    ctx2.on_quit = lambda: quit_calls.append("quit")
+    app2 = AirPlayPresenceApp(ctx2)
+    async with app2.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert app2.query_one("#btn-detach").display is True
+        await pilot.press("d")
+        await pilot.pause()
+    assert app2.detached is True
+    assert app2.quit_requested is False
+    assert quit_calls == []
+    assert ctx2.stop_event.is_set() is False
+
+    # Detachable mode: Ctrl+Q (action_quit) also detaches without stopping daemon
+    ctx3, _config3, _idle_config3, _state3 = _make_ctx(tmp_path)
+    quit_calls3: list[str] = []
+    ctx3.detachable = True
+    ctx3.on_quit = lambda: quit_calls3.append("quit")
+    app3 = AirPlayPresenceApp(ctx3)
+    async with app3.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await app3.action_quit()
+        await pilot.pause()
+    assert app3.detached is True
+    assert quit_calls3 == []
+    assert ctx3.stop_event.is_set() is False
+
+    # Detachable mode: Q invokes on_quit and sets stop_event
+    ctx4, _config4, _idle_config4, _state4 = _make_ctx(tmp_path)
+    quit_calls4: list[str] = []
+    ctx4.detachable = True
+    ctx4.on_quit = lambda: quit_calls4.append("quit")
+    app4 = AirPlayPresenceApp(ctx4)
+    async with app4.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("q")
+        await pilot.pause()
+    assert app4.quit_requested is True
+    assert app4.detached is False
+    assert quit_calls4 == ["quit"]
+    assert ctx4.stop_event.is_set() is True
