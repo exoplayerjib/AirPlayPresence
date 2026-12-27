@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include "dnssd.h"
 #include "logger.h"
 #include "raop.h"
+#include "audio_activity.h"
 #include "audio_renderer.h"
 #include "audio_tap.h"
 
@@ -43,12 +45,26 @@ constexpr double kDbLow = -30.0;
 constexpr double kDbHigh = 0.0;
 constexpr double kMaxAudioDelayMs = 1000.0;
 constexpr int kMaxSpectrumBands = 512;
+constexpr double kRendererRestartInterval = 5.0;
 
 int64_t validate_audio_delay_ms_to_ns(double delay_ms) {
     if (!std::isfinite(delay_ms) || std::abs(delay_ms) > kMaxAudioDelayMs) {
         throw std::invalid_argument("audio_delay_ms must be between -1000 and 1000");
     }
     return static_cast<int64_t>(std::llround(delay_ms * 1'000'000.0));
+}
+
+double monotonic_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/** Text that came over the network: it need not be UTF-8, and must not raise. */
+py::str to_py_text(const std::string &text) {
+    PyObject *decoded = PyUnicode_DecodeUTF8(text.data(), static_cast<Py_ssize_t>(text.size()), "replace");
+    if (!decoded) {
+        throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::str>(decoded);
 }
 
 std::string make_random_mac() {
@@ -132,6 +148,14 @@ void feed_spectrum(const py::bytes &pcm, int rate) {
     AudioTap::instance().ingest(stereo.data(), frames, rate, AudioTap::SteadyClock::now() - length);
 }
 
+/** Test hook: see run_test_pipeline(). */
+std::pair<int, std::string> run_pipeline(const std::string &description, double seconds) {
+    if (!ensure_gstreamer_init()) {
+        throw std::runtime_error("failed to initialize GStreamer (required plugins missing?)");
+    }
+    return run_test_pipeline(description, seconds);
+}
+
 }  // namespace
 
 class NativeAirPlayServer {
@@ -211,6 +235,8 @@ public:
         rtptime_end_.store(0);
         rtptime_prev_.store(0);
         current_volume_.store(-15.0);
+        activity_ = AudioActivity();
+        renderer_restarted_at_ = -HUGE_VAL;
 
         // Release the GIL while initializing GStreamer, RAOP, DNS-SD, and GLib loop
         std::string err;
@@ -252,7 +278,44 @@ public:
         audio_delay_alac_ns_.store(validate_audio_delay_ms_to_ns(delay_ms), std::memory_order_relaxed);
     }
 
+    uint64_t remote_clock_offset() const {
+        return remote_clock_offset_.load();
+    }
+
 private:
+    struct LogLine {
+        int level;
+        std::string text;
+    };
+
+    /**
+     * Held around every audio_renderer_* call, since libairplay makes them from
+     * several threads. The renderer logs from inside those calls and a log
+     * callback needs the GIL, so cb_render_log() only collects the lines and
+     * they are passed on once the lock is released. That way nobody waits for
+     * the GIL while holding this lock, whatever a GIL holder may be waiting for.
+     */
+    class RendererLock {
+    public:
+        explicit RendererLock(NativeAirPlayServer *self) : self_(self), lock_(self->renderer_mutex_) {}
+
+        ~RendererLock() {
+            std::vector<LogLine> lines;
+            lines.swap(self_->render_log_);
+            lock_.unlock();
+            for (const LogLine &line : lines) {
+                self_->emit_log(line.level, line.text);
+            }
+        }
+
+        RendererLock(const RendererLock &) = delete;
+        RendererLock &operator=(const RendererLock &) = delete;
+
+    private:
+        NativeAirPlayServer *self_;
+        std::unique_lock<std::mutex> lock_;
+    };
+
     std::string start_native() {
         if (!ensure_gstreamer_init()) {
             return "failed to initialize GStreamer (required plugins missing?)";
@@ -261,19 +324,22 @@ private:
 
         render_logger_ = logger_init();
         if (render_logger_) {
-            logger_set_callback(render_logger_, &NativeAirPlayServer::cb_log, this);
+            logger_set_callback(render_logger_, &NativeAirPlayServer::cb_render_log, this);
             logger_set_level(render_logger_, LOGGER_INFO);
         }
 
         bool video_sync = false;
         std::string empty_rtp;
-        audio_renderer_init(
-            render_logger_,
-            audio_device_.c_str(),
-            &audio_sync_,
-            &video_sync,
-            empty_rtp.c_str()
-        );
+        {
+            RendererLock lock(this);
+            audio_renderer_init(
+                render_logger_,
+                audio_device_.c_str(),
+                &audio_sync_,
+                &video_sync,
+                empty_rtp.c_str()
+            );
+        }
         audio_renderer_initialized_ = true;
 
         int dnssd_error = 0;
@@ -345,6 +411,14 @@ private:
         cbs.audio_set_coverart = &NativeAirPlayServer::cb_audio_set_coverart;
         cbs.audio_stop_coverart_rendering = &NativeAirPlayServer::cb_audio_stop_coverart_rendering;
         cbs.audio_set_progress = &NativeAirPlayServer::cb_audio_set_progress;
+        // Video is not advertised, but any client can still send these requests
+        // and libairplay calls the handlers without checking that they exist.
+        cbs.on_video_play = &NativeAirPlayServer::cb_on_video_play;
+        cbs.on_video_scrub = &NativeAirPlayServer::cb_on_video_scrub;
+        cbs.on_video_rate = &NativeAirPlayServer::cb_on_video_rate;
+        cbs.on_video_stop = &NativeAirPlayServer::cb_on_video_stop;
+        cbs.on_video_acquire_playback_info = &NativeAirPlayServer::cb_on_video_acquire_playback_info;
+        cbs.on_video_playlist_remove = &NativeAirPlayServer::cb_on_video_playlist_remove;
 
         raop_ = raop_init(&cbs);
         if (!raop_) {
@@ -490,7 +564,8 @@ private:
                 dnssd_ = nullptr;
             }
             if (audio_renderer_initialized_) {
-                audio_renderer_stop();
+                RendererLock lock(this);
+                stop_renderer();
                 audio_renderer_destroy();
                 audio_renderer_initialized_ = false;
             }
@@ -536,13 +611,69 @@ private:
             if (stopping_.load()) {
                 return;
             }
-            fn();
-        } catch (const py::error_already_set &) {
-            // Never let Python exceptions escape into C libairplay callbacks
-            PyErr_Clear();
+            try {
+                fn();
+            } catch (const py::error_already_set &) {
+                // Never let Python exceptions escape into C libairplay callbacks.
+                // Caught in here, not below, where the GIL is already released.
+            }
         } catch (...) {
             // Swallow unexpected C++ exceptions at C ABI boundary
         }
+    }
+
+    /** Stop the pipeline; a failure it had is over with it. Needs the renderer lock. */
+    void stop_renderer() {
+        audio_renderer_stop();
+        PipelineErrors::instance().clear_failed();
+    }
+
+    /** Restart a pipeline that failed, but not in a tight loop. Needs the renderer lock. */
+    void revive_renderer(unsigned char ct) {
+        if (!PipelineErrors::instance().failed()) {
+            return;
+        }
+        const double now = monotonic_seconds();
+        if (now - renderer_restarted_at_ < kRendererRestartInterval) {
+            return;
+        }
+        renderer_restarted_at_ = now;
+        stop_renderer();
+        audio_renderer_start(&ct);
+    }
+
+    /**
+     * Update the activity and announce the state `fn` returns, as one step:
+     * packets and the timer run on different threads, and a "paused" delivered
+     * after the "playing" that followed it would stick. This mutex is held
+     * while waiting for the GIL, so it must never be taken with the GIL held.
+     */
+    template <typename Fn>
+    void update_activity(Fn &&fn) {
+        std::lock_guard<std::mutex> lock(activity_mutex_);
+        if (const char *state = fn(activity_, monotonic_seconds())) {
+            emit_state(state);
+        }
+    }
+
+    void announce_stopped() {
+        update_activity([](AudioActivity &activity, double) {
+            activity.stop();
+            return "stopped";
+        });
+    }
+
+    void emit_log(int level, const std::string &text) {
+        invoke_py([&]() {
+            py::object cb;
+            {
+                std::lock_guard<std::mutex> lock(cb_mutex_);
+                cb = on_log_;
+            }
+            if (cb) {
+                cb(level, to_py_text(text));
+            }
+        });
     }
 
     void emit_progress(uint32_t start, uint32_t curr, uint32_t end) {
@@ -584,7 +715,7 @@ private:
                 cb = on_connection_;
             }
             if (cb) {
-                cb(connected, client_name);
+                cb(connected, to_py_text(client_name));
             }
         });
     }
@@ -623,6 +754,11 @@ private:
                 self->rtptime_prev_.store(curr);
             }
         }
+        self->update_activity([](AudioActivity &activity, double now) { return activity.tick(now); });
+        const std::string error = PipelineErrors::instance().take();
+        if (!error.empty()) {
+            self->emit_log(LOGGER_ERR, "GStreamer error (audio): " + error);
+        }
         return G_SOURCE_CONTINUE;
     }
 
@@ -631,17 +767,16 @@ private:
         if (!self || !msg) {
             return;
         }
-        std::string text(msg);
-        self->invoke_py([&]() {
-            py::object cb;
-            {
-                std::lock_guard<std::mutex> lock(self->cb_mutex_);
-                cb = self->on_log_;
-            }
-            if (cb) {
-                cb(level, text);
-            }
-        });
+        self->emit_log(level, msg);
+    }
+
+    /** Log callback of the renderer: see RendererLock. */
+    static void cb_render_log(void *cls, int level, const char *msg) {
+        auto *self = static_cast<NativeAirPlayServer *>(cls);
+        if (!self || !msg) {
+            return;
+        }
+        self->render_log_.push_back({level, msg});
     }
 
     static void cb_conn_init(void *cls) {
@@ -659,9 +794,10 @@ private:
             self->open_connections_.store(0);
             self->remote_clock_offset_.store(0);
             if (self->audio_renderer_initialized_) {
-                audio_renderer_stop();
+                RendererLock lock(self);
+                self->stop_renderer();
             }
-            self->emit_state("stopped");
+            self->announce_stopped();
             self->emit_connection(false, self->last_client_name_);
         }
     }
@@ -671,7 +807,7 @@ private:
     static void cb_conn_reset(void *cls, int /*reason*/) {
         auto *self = static_cast<NativeAirPlayServer *>(cls);
         if (!self) return;
-        self->emit_state("stopped");
+        self->announce_stopped();
     }
 
     static void cb_report_client_request(void *cls, char * /*deviceid*/, char * /*model*/, char *name, bool *admit) {
@@ -711,7 +847,16 @@ private:
             // AAC (mirror mode): no progress timestamps available
             self->monitor_progress_.store(false);
         }
-        audio_renderer_render_buffer(data->data, &(data->data_len), &(data->seqnum), &(data->ntp_time_remote));
+        {
+            RendererLock lock(self);
+            self->revive_renderer(data->ct);
+            audio_renderer_render_buffer(data->data, &(data->data_len), &(data->seqnum), &(data->ntp_time_remote));
+        }
+        self->update_activity([self](AudioActivity &activity, double now) {
+            // libairplay reports a disconnect before it joins the audio thread:
+            // packets that still get through must not follow "stopped"
+            return self->open_connections_.load() > 0 ? activity.packet(now) : nullptr;
+        });
     }
 
     static void cb_video_process(void * /*cls*/, raop_ntp_t * /*ntp*/, video_decode_struct * /*data*/) {}
@@ -722,7 +867,12 @@ private:
 
     static void cb_video_resume(void * /*cls*/) {}
 
-    static void cb_video_reset(void * /*cls*/, reset_type_t /*reset_type*/) {}
+    /** A stream ended or another device took over: whatever comes next has its own clock. */
+    static void cb_video_reset(void *cls, reset_type_t /*reset_type*/) {
+        auto *self = static_cast<NativeAirPlayServer *>(cls);
+        if (!self) return;
+        self->remote_clock_offset_.store(0);
+    }
 
     static int cb_video_set_codec_and_size(
         void * /*cls*/,
@@ -737,13 +887,37 @@ private:
         return 0;
     }
 
+    static void cb_on_video_play(void * /*cls*/, const char * /*location*/, const float /*start_position*/) {}
+
+    static void cb_on_video_scrub(void * /*cls*/, const float /*position*/) {}
+
+    static void cb_on_video_rate(void * /*cls*/, const float /*rate*/) {}
+
+    static void cb_on_video_stop(void * /*cls*/) {}
+
+    static void cb_on_video_acquire_playback_info(void * /*cls*/, playback_info_t *info) {
+        if (!info) return;
+        // libairplay passes uninitialised memory. A position of -1 means "nothing
+        // is playing"; a duration of -1 would mean "finished" and hang up.
+        *info = playback_info_t{};
+        info->position = -1.0;
+    }
+
+    static float cb_on_video_playlist_remove(void * /*cls*/) {
+        return 0.0f;
+    }
+
     static void cb_audio_flush(void *cls) {
         auto *self = static_cast<NativeAirPlayServer *>(cls);
         if (!self) return;
         if (self->audio_renderer_initialized_) {
+            RendererLock lock(self);
             audio_renderer_flush();
         }
-        self->emit_state("flushed");
+        self->update_activity([](AudioActivity &activity, double now) {
+            activity.flush(now);
+            return "flushed";
+        });
     }
 
     static double cb_audio_set_client_volume(void *cls) {
@@ -772,6 +946,7 @@ private:
             double db = kDbLow + (kDbHigh - kDbLow) * frac;
             gst_vol = std::pow(10.0, 0.05 * db);
         }
+        RendererLock lock(self);
         audio_renderer_set_volume(gst_vol);
     }
 
@@ -785,10 +960,13 @@ private:
     ) {
         auto *self = static_cast<NativeAirPlayServer *>(cls);
         if (!self || !ct) return;
+        // A device that was just replaced may have sent audio after
+        // cb_video_reset(). By now its audio thread is gone for good.
+        self->remote_clock_offset_.store(0);
         if (self->audio_renderer_initialized_) {
+            RendererLock lock(self);
             audio_renderer_start(ct);
         }
-        self->emit_state("playing");
     }
 
     static void cb_audio_set_metadata(void *cls, const void *buffer, int buflen) {
@@ -875,6 +1053,13 @@ private:
     std::atomic<uint32_t> rtptime_prev_{0};
     std::atomic<double> current_volume_{-15.0};
 
+    std::mutex renderer_mutex_;  // see RendererLock; also guards the two below
+    std::vector<LogLine> render_log_;
+    double renderer_restarted_at_ = -HUGE_VAL;
+
+    std::mutex activity_mutex_;  // see update_activity()
+    AudioActivity activity_;
+
     std::mutex cb_mutex_;
     py::object on_metadata_;
     py::object on_cover_art_;
@@ -890,6 +1075,15 @@ PYBIND11_MODULE(_airplay, m) {
     m.def("spectrum", &read_spectrum, py::arg("bands"),
           "Per-channel (left, right) band magnitudes of the audio playing now, or None.");
     m.def("_feed_spectrum", &feed_spectrum, py::arg("pcm"), py::arg("rate"));
+    m.def("_run_pipeline", &run_pipeline, py::arg("description"), py::arg("seconds"),
+          py::call_guard<py::gil_scoped_release>());
+
+    py::class_<AudioActivity>(m, "_AudioActivity")
+        .def(py::init<>())
+        .def("packet", &AudioActivity::packet, py::arg("now"))
+        .def("flush", &AudioActivity::flush, py::arg("now"))
+        .def("tick", &AudioActivity::tick, py::arg("now"))
+        .def("stop", &AudioActivity::stop);
 
     py::class_<NativeAirPlayServer>(m, "NativeAirPlayServer")
         .def(
@@ -920,5 +1114,6 @@ PYBIND11_MODULE(_airplay, m) {
         .def_property_readonly("port", &NativeAirPlayServer::port)
         .def_property_readonly("name", &NativeAirPlayServer::name)
         .def_property_readonly("audio_sync", &NativeAirPlayServer::audio_sync)
+        .def_property_readonly("_remote_clock_offset", &NativeAirPlayServer::remote_clock_offset)
         .def_property("audio_delay_ms", &NativeAirPlayServer::audio_delay_ms, &NativeAirPlayServer::set_audio_delay_ms);
 }

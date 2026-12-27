@@ -97,6 +97,107 @@ def test_stale_and_new_track_signature():
     assert new_track_signature((12.0, 120.0), (10.0, 120.0)) is False
 
 
+def test_begin_track_does_not_take_the_first_print_for_a_seek():
+    clock = FakeClock()
+    tracker = ProgressTracker(clock=clock)
+    tracker.begin_track()
+    tracker.set(20.0, 200.0)
+    for position in (100.0, 101.0):  # one genuine seek
+        clock.advance(1.0)
+        tracker.set(position, 200.0)
+    assert tracker.seek_seq == 1
+    base = tracker.seek_base(SEEK_BASE_MAX_AGE)
+    clock.advance(1.0)
+    tracker.set(150.0, 200.0)  # still unconfirmed when the track changes
+
+    tracker.begin_track()
+    assert tracker.seek_seq == 1
+    assert tracker.seek_base(SEEK_BASE_MAX_AGE) not in (None, base)
+    for position in (0.0, 1.0, 2.0):
+        clock.advance(1.0)
+        tracker.set(position, 180.0)
+    assert tracker.seek_seq == 1
+
+
+def test_new_track_has_no_progress_until_a_print_of_its_own():
+    clock = FakeClock()
+    tracker = ProgressTracker(clock=clock)
+    tracker.begin_track()
+    tracker.set(60.0, 200.0)
+    clock.advance(1.0)
+    tracker.begin_track()
+    assert tracker.snapshot() is None
+
+    tracker.set(61.0, 200.0)  # the old track, reported once more
+    assert tracker.snapshot() is None
+    clock.advance(PAUSE_TIMEOUT * 4)
+    assert not tracker.stale(PAUSE_TIMEOUT)
+
+    tracker.set(0.0, 180.0)
+    assert tracker.snapshot(raw=True) == (0.0, 180.0)
+    clock.advance(PAUSE_TIMEOUT + 0.1)
+    assert tracker.stale(PAUSE_TIMEOUT)
+
+
+def test_print_that_landed_before_the_metadata_counts_for_the_new_track():
+    clock = FakeClock()
+    tracker = ProgressTracker(clock=clock)
+    # nothing was playing before, so whatever was printed belongs to the first track
+    tracker.set(42.0, 200.0)
+    tracker.begin_track()
+    assert tracker.snapshot(raw=True) == (42.0, 200.0)
+
+    clock.advance(1.0)
+    tracker.set(0.0, 180.0)
+    tracker.begin_track()
+    assert tracker.snapshot(raw=True) == (0.0, 180.0)
+
+    # skipped too early in the track for the reset to look like a jump
+    clock.advance(1.0)
+    tracker.set(0.0, 210.0)
+    tracker.begin_track()
+    assert tracker.snapshot(raw=True) == (0.0, 210.0)
+    clock.advance(1.0)
+    tracker.set(1.0, 210.0)
+    assert tracker.snapshot(raw=True) == (1.0, 210.0)
+    assert tracker.seek_seq == 0
+
+    # nor does it matter how long the previous track had been silent
+    clock.advance(600.0)
+    tracker.set(0.0, 190.0)
+    tracker.begin_track()
+    assert tracker.snapshot(raw=True) == (0.0, 190.0)
+
+    # none of those resets says anything about a track that never reports progress
+    clock.advance(0.5)
+    tracker.begin_track()
+    assert tracker.snapshot() is None
+
+
+def test_song_after_radio_owns_the_print_that_preceded_its_metadata():
+    clock = FakeClock()
+    tracker = ProgressTracker(clock=clock)
+    tracker.begin_track()  # radio
+    clock.advance(600.0)
+    tracker.set(0.0, 180.0)
+    tracker.begin_track()
+    clock.advance(1.0)
+    tracker.set(1.0, 180.0)
+    assert tracker.snapshot(raw=True) == (1.0, 180.0)
+
+
+def test_silent_track_is_stale_only_when_audio_is_known_to_be_stopped():
+    clock = FakeClock()
+    tracker = ProgressTracker(clock=clock)
+    tracker.set(60.0, 200.0)
+    clock.advance(30.0)
+    tracker.begin_track()
+    assert not tracker.stale(PAUSE_TIMEOUT, audio_stopped=True)
+    clock.advance(PAUSE_TIMEOUT + 0.1)
+    assert not tracker.stale(PAUSE_TIMEOUT)
+    assert tracker.stale(PAUSE_TIMEOUT, audio_stopped=True)
+
+
 def test_session_store_snapshot():
     clock = FakeClock()
     tracker = ProgressTracker(clock=clock)

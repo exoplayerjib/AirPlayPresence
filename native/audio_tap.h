@@ -1,5 +1,6 @@
 /**
- * Passive PCM tap + spectrum analyser for the terminal visualizer.
+ * Passive PCM tap + spectrum analyser for the terminal visualizer, and the
+ * error reports of the pipelines it is attached to.
  *
  * Copyright (C) 2026 AirPlayPresence contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -7,10 +8,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -44,3 +47,30 @@ private:
     uint64_t anchor_frame_ = 0;
     SteadyClock::time_point anchor_time_{};
 };
+
+/**
+ * What UxPlay's pipelines said when they failed. Nothing here reads their bus,
+ * so every message is dropped as it is posted and only errors leave a trace.
+ */
+class PipelineErrors {
+public:
+    static PipelineErrors &instance();
+
+    /** Called on GStreamer's streaming threads. */
+    void record(std::string text);
+
+    /** The first error since the last call, or an empty string. */
+    std::string take();
+
+    /** True from an error until clear_failed(), whether or not it was taken. */
+    bool failed() const { return failed_.load(); }
+    void clear_failed() { failed_.store(false); }
+
+private:
+    std::mutex mutex_;
+    std::string text_;
+    std::atomic<bool> failed_{false};
+};
+
+/** Test hook: run a pipeline built like UxPlay's; (messages left on its bus, error). */
+std::pair<int, std::string> run_test_pipeline(const std::string &description, double seconds);

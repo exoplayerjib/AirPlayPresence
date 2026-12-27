@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 
 from ..artwork import (
     ArtWorker,
@@ -20,7 +21,6 @@ from ..constants import (
     PAUSE_TIMEOUT,
     PROGRESS_WAIT,
     RESUME_THROTTLE,
-    SEEK_BASE_MAX_AGE,
     STATUS_DISPLAY_MAP,
 )
 from ..core.bus import EventBus
@@ -38,10 +38,18 @@ from ..core.events import (
     TunnelStateChanged,
 )
 from ..core.models import TrackMetadata
-from ..playback import ProgressTracker, SessionStore, new_track_signature
+from ..playback import ProgressTracker, SessionStore
 from ..presence import PresenceService, build_idle_payload, build_payload, slot_value
 
 log = logging.getLogger("airplay-presence")
+
+# How often the runner ticks, and how often while a track waits to be published
+TICK_INTERVAL = 0.5
+PENDING_TICK_INTERVAL = 0.1
+
+
+def _identity(meta: dict) -> tuple[str, str, str]:
+    return (meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "")
 
 
 class PresenceCoordinator:
@@ -84,16 +92,16 @@ class PresenceCoordinator:
         self._image_nonce = ImageUrlNonce(ART_NONCE_REFRESH, clock=self._clock)
         self._idle_image_nonce = ImageUrlNonce(ART_NONCE_REFRESH, clock=self._clock)
 
-        self._last_identity: tuple[str, str, str] | None = None
+        self._last_identity: tuple[str, str, str] | None = None  # last track published
+        self._pending_since: float | None = None  # new track not published yet
+        self._audio_flowing: bool | None = None  # None: the receiver never said
         self._last_seen_position: float | None = None
         self._last_seen_seek = 0
         self._timer_pending = False
-        self._pending_prior: tuple[float, float] | None = None
         self._current_meta: dict | None = None
         self._current_image: str | None = None
         self._active = False
         self._last_payload: dict | None = None
-        self._last_job_at = 0.0
         self._last_track_event_at = 0.0
         self._rot_idx = 0
         self._last_rotation = self._clock.monotonic()
@@ -101,6 +109,7 @@ class PresenceCoordinator:
         self._idle_since: float | None = None
         self._current_idle_reason: str | None = None
         self._idle_tunnel_gen = artwork.tunnel_generation
+        self._idle_revision = idle_config.revision
 
     def startup(self) -> None:
         if self.idle_config.get().get("enabled"):
@@ -127,6 +136,7 @@ class PresenceCoordinator:
     def _publish_idle(
         self, reason: str, force: bool = False, throttle: float | None = RESUME_THROTTLE
     ) -> None:
+        self._idle_revision = self.idle_config.revision
         cfg = self.idle_config.get()
         if not cfg.get("enabled"):
             if self._current_idle_reason is not None:
@@ -156,50 +166,49 @@ class PresenceCoordinator:
         if self.bridge.ipc_open:
             self.bridge.update(payload, throttle=throttle, force=force)
 
-    def _wait_for_progress(
-        self, changed_at: float | None, prior: tuple[float, float] | None
-    ) -> tuple[float, float] | None:
-        if changed_at is None:
-            return self.progress.snapshot()
-        deadline = self._clock.monotonic() + PROGRESS_WAIT
-        while True:
-            cur = self.progress.snapshot(min_at=changed_at, raw=True)
-            if cur is not None and new_track_signature(cur, prior):
-                return self.progress.snapshot(min_at=changed_at)
-            if self._clock.monotonic() >= deadline:
-                return None
-            self._clock.sleep(0.2)
+    @property
+    def publish_pending(self) -> bool:
+        """Is a new track waiting out the skip debounce before going to Discord?"""
+        return self._pending_since is not None
+
+    def _publish_if_due(self, waited: float) -> None:
+        if waited < self.debounce_delay or self._current_meta is None:
+            return
+        if waited < PROGRESS_WAIT and self.progress.snapshot() is None:
+            return
+        self._pending_since = None
+        # Skipping away and back leaves the same identity on Discord, but not its timer
+        force = _identity(self._current_meta) == self._last_identity
+        self._send_update(self._current_meta, force=force)
+
+    def _track_changed(self, meta: dict) -> None:
+        current = self._current_meta
+        if current is not None and _identity(meta) == _identity(current):
+            if self._pending_since is not None:
+                if meta != current:
+                    self._show_track(meta)
+            elif not self._active and self._audio_flowing is False:
+                self._current_meta = dict(meta)  # still paused, "playing" restores it
+            else:
+                self._send_update(meta)
+            return
+        self.artwork.begin_track()
+        self.progress.begin_track()
+        self._last_payload = None  # the old track's: nothing may re-send it from here on
+        self._active = True
+        if self.debounce_delay > 0:
+            self._pending_since = self._clock.monotonic()
+            self._show_track(meta)
+        else:
+            self._send_update(meta)
 
     def _request_art(self, meta: dict) -> None:
         if self.art_worker is not None:
             self.art_worker.request(meta)
 
-    def _send_update(
-        self,
-        meta: dict,
-        wait_progress: bool,
-        throttle: float | None = None,
-        force: bool = False,
-    ) -> None:
-        self._last_seen_position = None
-        identity = (meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "")
-        changed = identity != self._last_identity
-        self._last_identity = identity
-        if wait_progress:
-            prior = self.progress.seek_base(SEEK_BASE_MAX_AGE) or self.progress.snapshot(raw=True)
-            changed_at = self._clock.monotonic() if changed else None
-            progress_snap = self._wait_for_progress(changed_at, prior)
-            self._timer_pending = progress_snap is None
-            self._pending_prior = prior if self._timer_pending else None
-        else:
-            progress_snap = self.progress.snapshot()
-            self._timer_pending = progress_snap is None
-            self._pending_prior = None
-
+    def _show_track(self, meta: dict) -> None:
+        """Hand the track and any cover already at hand to the UIs and MPRIS."""
         self._last_tunnel_gen = self.artwork.tunnel_generation
-        if changed:
-            self.artwork.begin_track()
-
         image_url = self.artwork.cached_url(meta)
         if image_url is None:
             image_url = self.artwork.try_local_url(meta)
@@ -212,10 +221,23 @@ class PresenceCoordinator:
         if self.mpris is not None:
             self.mpris.publish(meta, image_url, paused=False)
 
+    def _send_update(
+        self,
+        meta: dict,
+        throttle: float | None = None,
+        force: bool = False,
+    ) -> None:
+        self._last_seen_position = None
+        self._last_identity = _identity(meta)
+        # A held track has not moved since its last print
+        progress_snap = self.progress.snapshot(raw=not self._active)
+        self._timer_pending = progress_snap is None
+        self._show_track(meta)
+
         mapping = self.config.get()
         payload = build_payload(
             meta,
-            self._image_nonce.url_for(image_url),
+            self._image_nonce.url_for(self._current_image),
             progress_snap,
             mapping,
             now=self._clock.time(),
@@ -242,8 +264,11 @@ class PresenceCoordinator:
             self._publish_idle("pre-tunnel")
         self._last_payload = payload
         self.state.set_payload(payload)
+        self._last_seen_seek = self.progress.seek_seq
+        self._active = True
 
     def _clear_presence(self, paused: bool) -> None:
+        self._pending_since = None
         self.state.set_payload(None)
         if paused:
             self.state.set_paused()
@@ -258,6 +283,29 @@ class PresenceCoordinator:
         self._last_identity = None
         self._active = False
         self._publish_idle("paused" if paused else "idle")
+
+    def _end_session(self) -> None:
+        self._audio_flowing = None
+        if self._active or self._current_meta is not None:
+            self._clear_presence(paused=False)
+        self.progress.reset()
+        self._last_seen_seek = self.progress.seek_seq
+
+    def _resume(self) -> None:
+        if self._current_meta is not None:
+            log.info("playback resumed, restoring presence")
+            self._send_update(self._current_meta, throttle=RESUME_THROTTLE)
+
+    def _idle_config_changed(self) -> None:
+        self._idle_revision = self.idle_config.revision
+        if self._pending_since is not None:
+            log.debug("custom presence saved; a track is about to replace it")
+        elif self._current_idle_reason is not None:
+            self._publish_idle(self._current_idle_reason, force=True)
+        elif not self._active:
+            self._publish_idle("idle", force=True)
+        else:
+            log.debug("custom presence saved; music presence stays live")
 
     def _apply_art(self, key: tuple[str, str], url: str | None) -> None:
         if not self._active or self._current_meta is None:
@@ -291,7 +339,8 @@ class PresenceCoordinator:
 
         if isinstance(event, CoverArtReceived):
             accepted = self.local_art.update_bytes(event.data)
-            if accepted and self._active and self._current_meta is not None:
+            # Claimed even while paused, or the next track would take it for its own
+            if accepted and self._current_meta is not None:
                 url = self.artwork.try_local_url(self._current_meta)
                 if url:
                     key = (
@@ -308,30 +357,35 @@ class PresenceCoordinator:
             return
 
         if isinstance(event, TrackChanged):
-            self._last_job_at = self._clock.monotonic()
-            self._last_track_event_at = self._last_job_at
+            self._last_track_event_at = self._clock.monotonic()
             meta: TrackMetadata | None = event.metadata
             if meta is None or not meta.has_track:
                 log.info("no track in metadata, clearing presence")
                 self._clear_presence(paused=False)
                 return
-            self._send_update(meta.to_dict(), wait_progress=True)
-            self._last_seen_seek = self.progress.seek_seq
-            self._active = True
+            self._track_changed(meta.to_dict())
             return
 
         if isinstance(event, PlaybackStateChanged):
             if event.state == "stopped":
-                if self._active or self._current_meta is not None:
-                    self._clear_presence(paused=False)
-            elif event.state in ("paused", "flushed"):
+                self._end_session()
+            elif event.state == "paused":
+                self._audio_flowing = False
                 if self._active:
                     self._clear_presence(paused=True)
+            elif event.state == "playing":
+                self._audio_flowing = True
+                self.progress.resume()
+                if not self._active:
+                    self._resume()
+            elif event.state == "flushed":
+                # Seeks and skips flush too; a real pause is followed by "paused"
+                log.debug("audio flushed (seek, skip or pause)")
             return
 
         if isinstance(event, ClientConnectionChanged):
-            if not event.connected and (self._active or self._current_meta is not None):
-                self._clear_presence(paused=False)
+            if not event.connected:
+                self._end_session()
             return
 
         if isinstance(event, TunnelStateChanged):
@@ -339,41 +393,32 @@ class PresenceCoordinator:
             return
 
         if isinstance(event, DiscordActivated):
-            if self.progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True) is None:
+            if self._pending_since is not None:
+                return  # goes out through the open gate when its wait is over
+            playing = self._active or (
+                self._audio_flowing is not False
+                and self.progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True) is not None
+            )
+            if playing and self._current_meta is not None:
+                self._send_update(self._current_meta, throttle=RESUME_THROTTLE)
+            else:
                 log.debug("discord: gate opened while idle/paused, not publishing")
                 if self._current_idle_reason is not None:
                     self._publish_idle(self._current_idle_reason, force=True)
-                return
-            if self._current_meta is not None:
-                self._send_update(
-                    self._current_meta, wait_progress=False, throttle=RESUME_THROTTLE
-                )
-                self._last_seen_seek = self.progress.seek_seq
-                self._active = True
             return
 
         if isinstance(event, ConfigUpdated):
-            if event.kind == "presence":
+            if event.kind == "idle":
+                if self.idle_config.revision != self._idle_revision:
+                    self._idle_config_changed()
+            elif self._pending_since is not None:
+                log.debug("%s settings saved; the waiting track will use them", event.kind)
+            elif event.kind == "presence":
                 if self._active and self._current_meta is not None:
-                    self._send_update(
-                        self._current_meta, wait_progress=False, throttle=RESUME_THROTTLE
-                    )
-                    self._last_seen_seek = self.progress.seek_seq
-            elif event.kind == "idle":
-                if self._current_idle_reason is not None:
-                    self._publish_idle(self._current_idle_reason, force=True)
-                elif not self._active:
-                    self._publish_idle("idle", force=True)
-                else:
-                    log.debug("custom presence saved; music presence stays live")
+                    self._send_update(self._current_meta, throttle=RESUME_THROTTLE)
             elif event.kind == "buttons":
                 if self._active and self._current_meta is not None:
-                    self._send_update(
-                        self._current_meta,
-                        wait_progress=False,
-                        throttle=RESUME_THROTTLE,
-                        force=True,
-                    )
+                    self._send_update(self._current_meta, throttle=RESUME_THROTTLE, force=True)
                 elif self._current_idle_reason is not None:
                     self._publish_idle(self._current_idle_reason, force=True)
                 else:
@@ -408,16 +453,19 @@ class PresenceCoordinator:
             self._publish_idle(self._current_idle_reason)
 
     def tick(self) -> None:
-        if self.idle_config.reload_if_changed():
-            if self._current_idle_reason is not None:
-                self._publish_idle(self._current_idle_reason, force=True)
-            elif not self._active:
-                self._publish_idle("idle", force=True)
+        self.idle_config.reload_if_changed()
+        # Compared by revision: an open TUI or web page may have reloaded the file first
+        if self.idle_config.revision != self._idle_revision:
+            self._idle_config_changed()
 
         nowm = self._clock.monotonic()
-        if self._active and self.progress.stale(PAUSE_TIMEOUT):
+        if self._active and self.progress.stale(
+            PAUSE_TIMEOUT, audio_stopped=self._audio_flowing is False
+        ):
             log.info("playback paused or stream ended, clearing presence")
             self._clear_presence(paused=True)
+        elif self._pending_since is not None:
+            self._publish_if_due(nowm - self._pending_since)
         elif not self._active:
             snap = self.progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True)
             if snap is not None:
@@ -426,26 +474,14 @@ class PresenceCoordinator:
                     and abs(snap[0] - self._last_seen_position) >= 0.5
                     and self._current_meta is not None
                 ):
-                    log.info("playback resumed, restoring presence")
-                    self._send_update(
-                        self._current_meta, wait_progress=False, throttle=RESUME_THROTTLE
-                    )
-                    self._active = True
+                    self._resume()
                 else:
                     self._last_seen_position = snap[0]
-        elif (
-            self.progress.seek_seq != self._last_seen_seek
-            and self._last_track_event_at <= self._last_job_at
-        ):
+        elif self.progress.seek_seq != self._last_seen_seek:
             self._last_seen_seek = self.progress.seek_seq
             if self._current_meta is not None:
                 log.info("track seek detected, updating presence timer")
-                self._send_update(
-                    self._current_meta,
-                    wait_progress=False,
-                    throttle=RESUME_THROTTLE,
-                    force=True,
-                )
+                self._send_update(self._current_meta, throttle=RESUME_THROTTLE, force=True)
         elif (
             self._active
             and self._current_meta is not None
@@ -495,17 +531,9 @@ class PresenceCoordinator:
                 self.state.set_status_line(line)
             self.bridge.update(payload, force=True)
         elif self._timer_pending:
-            snap = self.progress.snapshot(max_age=PAUSE_TIMEOUT, raw=True)
-            if (
-                snap is not None
-                and snap != self._pending_prior
-                and new_track_signature(snap, self._pending_prior)
-                and self._current_meta is not None
-            ):
+            if self.progress.snapshot() is not None and self._current_meta is not None:
                 log.info("track progress arrived, refreshing presence timer")
-                self._send_update(
-                    self._current_meta, wait_progress=False, throttle=RESUME_THROTTLE
-                )
+                self._send_update(self._current_meta, throttle=RESUME_THROTTLE)
 
         # Custom-presence keep-alive runs independently of the idle/paused branch above
         if (
@@ -543,26 +571,28 @@ class CoordinatorRunner:
 
     def _run(self) -> None:
         self.coordinator.startup()
+        last_tick = time.monotonic()
         while not self.stop_event.is_set():
+            pending = self.coordinator.publish_pending
+            next_tick = last_tick + (PENDING_TICK_INTERVAL if pending else TICK_INTERVAL)
             try:
-                first = self._queue.get(timeout=0.5)
+                self._handle(self._queue.get(timeout=max(0.0, next_tick - time.monotonic())))
+                # Only what is queued by now, so a steady stream cannot hold back the tick
+                for _ in range(self._queue.qsize()):
+                    self._handle(self._queue.get_nowait())
             except queue.Empty:
-                first = None
-            if first is not None:
-                batch: list[DomainEvent] = [first]
-                try:
-                    while True:
-                        batch.append(self._queue.get_nowait())
-                except queue.Empty:
-                    pass
-                for event in batch:
-                    try:
-                        self.coordinator.handle_event(event)
-                    except Exception:
-                        log.exception("coordinator failed handling %s", type(event).__name__)
+                pass
+            if time.monotonic() < next_tick:
                 continue
             try:
                 self.coordinator.tick()
             except Exception:
                 log.exception("coordinator tick failed")
+            last_tick = time.monotonic()
         self.coordinator.bridge.close()
+
+    def _handle(self, event: DomainEvent) -> None:
+        try:
+            self.coordinator.handle_event(event)
+        except Exception:
+            log.exception("coordinator failed handling %s", type(event).__name__)

@@ -57,15 +57,25 @@ def _attach_log_file(args) -> None:
     if not args.log:
         return
     path = Path(args.log).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Owner-only permissions: persists public tunnel URL and listening history
-    fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    os.close(fd)
-    os.chmod(str(path), 0o600)
-    handler = logging.FileHandler(path, mode="a", encoding="utf-8")
-    handler.setLevel(logging.DEBUG)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"))
-    logging.getLogger().addHandler(handler)
+    handler = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Owner-only permissions: persists public tunnel URL and listening history
+        fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        os.close(fd)
+        os.chmod(str(path), 0o600)
+        handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    except OSError as exc:
+        # e.g. a bind mount that Docker created as root; never fatal
+        log.warning(
+            "cannot use the log file %s (%s); continuing without it", path, exc.strerror or exc
+        )
+    else:
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+        )
+        logging.getLogger().addHandler(handler)
 
     def _thread_excepthook(exc) -> None:
         log.error(
@@ -76,6 +86,9 @@ def _attach_log_file(args) -> None:
 
     def _sys_excepthook(kind, value, tb) -> None:
         log.critical("uncaught exception in main thread", exc_info=(kind, value, tb))
+        if not _has_console():
+            # the process is about to exit, so nobody would read the ring
+            sys.__excepthook__(kind, value, tb)
 
     threading.excepthook = _thread_excepthook
     sys.excepthook = _sys_excepthook
@@ -83,7 +96,37 @@ def _attach_log_file(args) -> None:
         "session start: python %s on %s; dry_run=%s; tui=%s; args=%r",
         sys.version.split()[0], sys.platform, args.dry_run, not args.no_tui, vars(args),
     )
-    log.info("log file: %s (DEBUG level; exceptions and payloads included)", path)
+    if handler is not None:
+        log.info("log file: %s (DEBUG level; exceptions and payloads included)", path)
+
+
+def _has_console() -> bool:
+    # exact type: a FileHandler is a StreamHandler too, but not a visible one
+    return any(type(handler) is logging.StreamHandler for handler in logging.getLogger().handlers)
+
+
+def _fallback_logging(args) -> None:
+    """Send the log to stderr once the terminal UI is gone (or never started)."""
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        if not isinstance(handler, logging.FileHandler):  # the --log file keeps recording
+            root.removeHandler(handler)
+            handler.close()
+    console = logging.StreamHandler(sys.stderr)
+    console.setLevel(logging.DEBUG if args.verbose else logging.INFO)
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"))
+    root.addHandler(console)
+
+
+def _dump_recent_log(ring, count: int = 60) -> None:
+    """Print what only the in-memory ring has recorded so far."""
+    if ring is None:
+        return
+    for line in ring.snapshot()[-count:]:
+        try:
+            print(line.formatted, file=sys.stderr)
+        except (BrokenPipeError, ValueError):
+            return
 
 
 def _run_wait(args) -> int:
@@ -190,6 +233,10 @@ def main() -> int:
     signal.signal(signal.SIGTERM, shutdown)
 
     if not container.start():
+        if tui_planned and not daemon_mode:
+            # so far only the ring knows why; the other modes already logged it
+            _fallback_logging(args)
+            _dump_recent_log(ring)
         return 1
 
     control_server = None
@@ -209,25 +256,6 @@ def main() -> int:
             log.error("failed to start control socket: %s", exc)
             container.shutdown()
             return 1
-
-    def fallback_logging() -> None:
-        level = logging.DEBUG if args.verbose else logging.INFO
-        logging.basicConfig(
-            level=level,
-            format="%(asctime)s %(levelname)-7s %(message)s",
-            datefmt="%H:%M:%S",
-            stream=sys.stderr,
-            force=True,
-        )
-
-    def dump_recent_log(count: int = 60) -> None:
-        if ring is None:
-            return
-        for line in ring.snapshot()[-count:]:
-            try:
-                print(line.formatted, file=sys.stderr)
-            except (BrokenPipeError, ValueError):
-                return
 
     ui_error: list[BaseException] = []
     try:
@@ -271,7 +299,7 @@ def main() -> int:
             except Exception as exc:
                 ui_error.append(exc)
         if not daemon_mode and tui_planned and ui_error:
-            fallback_logging()
+            _fallback_logging(args)
             log.error("terminal UI failed: %s", ui_error[-1], exc_info=ui_error[-1])
         if not daemon_mode and (not tui_planned or ui_error):
             if container.gate_discord and not container.bridge.activated:
@@ -284,8 +312,8 @@ def main() -> int:
                 time.sleep(0.5)
                 container.check_airplay_alive()
         elif not daemon_mode and (container.failed.is_set() or container.crashed.is_set()):
-            fallback_logging()
-            dump_recent_log()
+            _fallback_logging(args)
+            _dump_recent_log(ring)
     finally:
         if control_server is not None:
             control_server.shutdown()

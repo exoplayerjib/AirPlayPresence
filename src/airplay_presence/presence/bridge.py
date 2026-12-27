@@ -19,6 +19,14 @@ from ..core.clock import Clock, SystemClock
 
 log = logging.getLogger("airplay-presence")
 
+# (op, payload, throttle hint, force); None ends the sender thread
+_Item = tuple[str, dict | None, float | None, bool]
+
+
+def _describe(exc: Exception) -> str:
+    # str(KeyError("evt")) is just "'evt'"
+    return str(exc) if isinstance(exc, (PyPresenceException, OSError)) else repr(exc)
+
 
 class PyPresenceTransport:
     """Production Discord IPC transport backed by ``pypresence.Presence``."""
@@ -37,6 +45,34 @@ class PyPresenceTransport:
 
     def close(self) -> None:
         self._rpc.close()
+
+
+class _SendQueue(queue.Queue):
+    """FIFO that folds a new send into the one still waiting at its tail.
+
+    Nothing drains the queue while Discord is closed, yet the heartbeat keeps
+    adding to it. The rules are those of ``PresenceService._absorb``, except that
+    a second clear in a row adds nothing. ``_put`` is ``queue.Queue``'s own
+    extension point and runs under its lock, so a fold never races the sender
+    thread's ``get``.
+    """
+
+    def _put(self, item: _Item | None) -> None:
+        if item is not None:
+            op, payload, hint, force = item
+            if self._tail_op() == "update":
+                waiting = self.queue.pop()
+                if op == "update" and hint is None:
+                    # a heartbeat must not slow down the seek it replaces
+                    item = (op, payload, waiting[2], force)
+            if op == "clear" and self._tail_op() == "clear":
+                return
+        super()._put(item)
+
+    def _tail_op(self) -> str | None:
+        """The waiting op at the tail; None when empty or closed (the sentinel stays put)."""
+        tail = self.queue[-1] if self.queue else None
+        return tail[0] if tail is not None else None
 
 
 class PresenceService:
@@ -58,9 +94,11 @@ class PresenceService:
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._rpc: Any = None
         self._last_send = 0.0
+        # No send before this: the heartbeat brings a failed payload back at every tick
+        self._hold_until = 0.0
         self._last_identity: dict | None = None
         self._cleared = True
-        self._queue: queue.Queue[tuple[str, dict | None, float | None, bool] | None] = queue.Queue()
+        self._queue: queue.Queue[_Item | None] = _SendQueue()
         self._thread: threading.Thread | None = None
         self._failed = threading.Event()
         self._stop_event = threading.Event()
@@ -166,7 +204,10 @@ class PresenceService:
                 continue
             if item is None:
                 break
-            self._process(*item)
+            try:
+                self._process(*item)
+            except Exception:
+                log.exception("unexpected error in the Discord sender, carrying on")
         self._disconnect()
 
     def _connect(self) -> bool:
@@ -188,8 +229,10 @@ class PresenceService:
                     self.client_id,
                 )
                 return False
-            except (PyPresenceException, OSError) as exc:
-                log.warning("Discord not reachable (%s), retrying in %.0fs", exc, backoff)
+            except Exception as exc:
+                log.warning(
+                    "Discord not reachable (%s), retrying in %.0fs", _describe(exc), backoff
+                )
                 if self._stop_event.wait(backoff):
                     return False
                 backoff = min(backoff * 2, 60)
@@ -267,18 +310,28 @@ class PresenceService:
         return self._clock.monotonic() - self._last_send
 
     def _throttle(self, min_wait: float) -> None:
-        wait = self._last_send + min_wait - self._clock.monotonic()
+        wait = max(self._last_send + min_wait, self._hold_until) - self._clock.monotonic()
         if wait > 0.5:
             log.info("discord: rate limit, sending in %.0fs", wait)
         if wait > 0:
             self._clock.sleep(wait)
 
+    def _hold(self) -> None:
+        self._hold_until = self._clock.monotonic() + max(self.min_interval, RESUME_THROTTLE)
+
     def _send(self, op: str, payload: dict | None) -> bool:
+        reopened = False
         for _ in range(4):
             if self.dry_run:
                 log.info("dry-run %s: %s", op, payload)
                 self._last_send = self._clock.monotonic()
                 return True
+            if self._rpc is None:
+                # The connection went down with an earlier payload, or just now with this one
+                self._reconnect()
+                if self._rpc is None:
+                    return False
+                reopened = True
             try:
                 if op == "update":
                     assert payload is not None
@@ -310,6 +363,7 @@ class PresenceService:
                     self._clock.sleep(self.min_interval)
                     continue
                 log.error("Discord rejected %s: %s", op, exc)
+                self._hold()
                 return False
             except (PipeClosed, ResponseTimeout, OSError) as exc:
                 log.warning("Discord connection lost (%s), reconnecting", exc)
@@ -319,8 +373,19 @@ class PresenceService:
                 continue
             except PyPresenceException as exc:
                 log.error("presence %s failed: %s", op, exc)
+                self._hold()
                 return False
+            except Exception as exc:
+                # pypresence has no exception of its own for a close frame (KeyError)
+                # or a truncated reply (JSONDecodeError): the connection is gone
+                self._disconnect()
+                if reopened:
+                    log.error("giving up on presence %s: %s", op, _describe(exc))
+                    self._hold()
+                    return False
+                log.warning("Discord connection lost (%s), reconnecting", _describe(exc))
         log.error("giving up on presence %s after repeated failures", op)
+        self._hold()
         return False
 
     def _reconnect(self) -> None:
@@ -333,8 +398,8 @@ class PresenceService:
             try:
                 rpc = self._transport_factory(self.client_id)
                 rpc.connect()
-            except (PyPresenceException, OSError) as exc:
-                log.warning("reconnect failed (%s), retrying in %.0fs", exc, backoff)
+            except Exception as exc:
+                log.warning("reconnect failed (%s), retrying in %.0fs", _describe(exc), backoff)
                 if self._stop_event.wait(backoff):
                     return
                 backoff = min(backoff * 2, 60)
@@ -351,3 +416,4 @@ class PresenceService:
             except Exception:
                 pass
             self._rpc = None
+        self._status = "disconnected"

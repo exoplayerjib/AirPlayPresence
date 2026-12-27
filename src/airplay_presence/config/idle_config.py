@@ -5,10 +5,13 @@ import os
 import threading
 from pathlib import Path
 
+from ..artwork.validation import idle_image_target
 from ..constants import (
     ACTIVITY_TYPE_OPTIONS,
     DEFAULT_IDLE_CONFIG,
+    DISCORD_IMAGE_LIMIT,
     FIELD_LIMIT,
+    IMAGE_PATH_LIMIT,
     STATUS_DISPLAY_OPTIONS,
 )
 from ..utils import clean_value
@@ -48,6 +51,7 @@ large_text = {large_text}
 # Image: a public https:// URL, a Discord Developer Portal asset key, or a
 # local image path (png/jpg/gif/webp). Local files are served to Discord
 # through the cover-art tunnel, so they only appear once the tunnel is ready.
+# Discord takes at most 256 characters for a URL or asset key.
 image = {image}
 
 # Member-list badge line: name | details | state
@@ -70,6 +74,18 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _checked_image(value: str) -> str:
+    """The image as configured, or ValueError: a cut URL or path points nowhere."""
+    kind, _path = idle_image_target(value)
+    label, limit = {
+        "url": ("image URL", DISCORD_IMAGE_LIMIT),
+        "local": ("image path", IMAGE_PATH_LIMIT),
+    }.get(kind, ("image asset key", DISCORD_IMAGE_LIMIT))
+    if len(value) > limit:
+        raise ValueError(f"{label} is {len(value)} characters long, the limit is {limit}")
+    return value
+
+
 def normalize_idle_config(data) -> dict:
     """Validate a custom-presence mapping (file, TUI form, or web payload)."""
     mapping = dict(DEFAULT_IDLE_CONFIG)
@@ -85,7 +101,8 @@ def normalize_idle_config(data) -> dict:
             continue
         if not isinstance(value, str):
             raise ValueError(f"invalid {key}")
-        mapping[key] = clean_value(value)[:FIELD_LIMIT]
+        value = clean_value(value)
+        mapping[key] = _checked_image(value) if key == "image" else value[:FIELD_LIMIT]
     display = str(data.get("status_display") or "").strip().lower()
     if display in STATUS_DISPLAY_OPTIONS:
         mapping["status_display"] = display
@@ -148,8 +165,10 @@ class IdlePresenceConfig:
             return False
         try:
             mapping = parse_idle_config(text)
-        except ValueError:
-            log.warning("invalid custom presence file %s, keeping previous values", self.path)
+        except ValueError as exc:
+            log.warning(
+                "invalid custom presence file %s (%s), keeping previous values", self.path, exc
+            )
             self._stamp = stamp
             return False
         with self._lock:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+
 from airplay_presence.artwork import (
     ArtworkService,
     DeezerArtSource,
@@ -12,7 +14,7 @@ from airplay_presence.artwork import (
     read_idle_image,
     valid_art_bytes,
 )
-from airplay_presence.constants import ART_TTL
+from airplay_presence.constants import ART_TTL, DISCORD_IMAGE_LIMIT
 from tests.fakes import FakeClock, FakeTunnel, make_jpeg
 
 
@@ -56,6 +58,33 @@ def test_image_url_nonce_stability_and_refresh():
     clock.advance(60.0)
     u3 = nonce.url_for("https://t.trycloudflare.com/art?h=def")
     assert u3 != u2
+
+
+def test_image_url_nonce_never_exceeds_the_discord_limit(monkeypatch):
+    # The suffix grows with the process-wide counter; start where it stays 6 characters
+    monkeypatch.setattr("airplay_presence.artwork.nonce._image_nonce", itertools.count(100))
+    clock = FakeClock()
+    nonce = ImageUrlNonce(refresh=60.0, clock=clock)
+
+    def url(length: int) -> str:
+        base = "https://cdn.example/a.png?sig="
+        return base + "f" * (length - len(base))
+
+    # Room for the suffix: nonced as usual
+    short = url(DISCORD_IMAGE_LIMIT - 20)
+    nonced = nonce.url_for(short)
+    assert nonced.startswith(f"{short}&v=") and len(nonced) <= DISCORD_IMAGE_LIMIT
+
+    # No room: the plain URL, also after the refresh interval
+    for length in (DISCORD_IMAGE_LIMIT - 3, DISCORD_IMAGE_LIMIT):
+        full = url(length)
+        assert nonce.url_for(full) == full
+        clock.advance(60.0)
+        assert nonce.url_for(full) == full
+
+    # Exactly at the limit still counts as fitting
+    exact = nonce.url_for(url(DISCORD_IMAGE_LIMIT - len("&v=100")))
+    assert len(exact) == DISCORD_IMAGE_LIMIT and "&v=" in exact
 
 
 def test_in_memory_local_art_owner_guard_and_stale_seq():

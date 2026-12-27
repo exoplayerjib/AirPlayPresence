@@ -27,14 +27,25 @@ target_link_libraries(uxplay_audio_renderer PUBLIC
 )
 
 # Route the renderer's pipeline construction through native/audio_tap.cpp, which
-# attaches the visualizer's PCM probe without modifying the submodule.
+# attaches the visualizer's PCM probe and reads the pipeline's bus without
+# modifying the submodule.
 target_compile_definitions(uxplay_audio_renderer PRIVATE
     gst_parse_launch=airplay_tap_parse_launch
+)
+
+# Route two calls inside libairplay through native/uxplay_guard.cpp, which refuses
+# the messages that would crash it. Per file, so that only these callers change.
+set_property(SOURCE "${UXPLAY_ROOT}/lib/http_request.c" TARGET_DIRECTORY airplay APPEND PROPERTY
+    COMPILE_DEFINITIONS strstr=airplay_guard_strstr
+)
+set_property(SOURCE "${UXPLAY_ROOT}/lib/raop.c" TARGET_DIRECTORY airplay APPEND PROPERTY
+    COMPILE_DEFINITIONS httpd_init=airplay_guard_httpd_init
 )
 
 pybind11_add_module(_airplay MODULE
     airplay_module.cpp
     audio_tap.cpp
+    uxplay_guard.cpp
 )
 target_include_directories(_airplay PRIVATE
     "${UXPLAY_ROOT}/lib"

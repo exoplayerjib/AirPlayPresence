@@ -35,12 +35,20 @@ def idle_image_target(value: str | None, base_dir: Path | None = None) -> tuple[
         return "none", None
     if text.lower().startswith(("http://", "https://")):
         return "url", None
-    path = Path(text).expanduser()
+    path = Path(text)
+    try:
+        path = path.expanduser()
+    except RuntimeError:  # unknown ~user: a path that leads nowhere
+        return "local", path
     if not path.is_absolute() and base_dir is not None:
         path = base_dir / path
     if text.startswith(("/", "~", "./", "../")) or "/" in text or "\\" in text:
         return "local", path
-    if path.exists() or path.suffix.lower() in _IDLE_IMAGE_SUFFIXES:
+    try:
+        exists = path.exists()
+    except OSError:  # name too long for a file (raised before Python 3.14)
+        exists = False
+    if exists or path.suffix.lower() in _IDLE_IMAGE_SUFFIXES:
         return "local", path
     return "asset", None
 

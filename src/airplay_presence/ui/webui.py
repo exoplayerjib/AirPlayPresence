@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import json
+import re
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,12 @@ from ..playback import SessionStore as AppState
 
 
 log = logging.getLogger("airplay-presence")
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+_AUTHORITY_RE = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::([0-9]{1,5}))?", re.IGNORECASE)
+# How much of a refused request's body is read off, and how long to wait for it
+REFUSED_BODY_MAX = 1024 * 1024
+REFUSED_BODY_TIMEOUT = 2.0
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -110,7 +117,7 @@ h1{font-size:1.3rem;margin:18px 0 4px;overflow-wrap:anywhere}
   <div class="line-row"><span>Line 2</span><input type="text" id="idle-details" maxlength="128"></div>
   <div class="line-row"><span>Line 3</span><input type="text" id="idle-state" maxlength="128"></div>
   <div class="line-row"><span>Line 4 (image hover text)</span><input type="text" id="idle-large_text" maxlength="128"></div>
-  <div class="line-row"><span>Image (https URL, Discord asset key, or local path)</span><input type="text" id="idle-image" maxlength="512"></div>
+  <div class="line-row"><span>Image (https URL, Discord asset key, or local path)</span><input type="text" id="idle-image" maxlength="4096"></div>
   <div class="row"><img id="idle-preview" alt=""><span id="idle-status"></span></div>
   <div class="row"><span>Member list shows</span><select id="idle-status_display"></select></div>
   <div class="row"><span>Elapsed timer</span><input type="checkbox" id="idle-timer"></div>
@@ -434,7 +441,11 @@ async function idleSave() {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(idleCfgFromUi()),
     });
-    if (!r.ok) { el("idle-status").textContent = "save failed"; return; }
+    if (!r.ok) {
+      const why = await r.json().catch(() => ({}));
+      el("idle-status").textContent = "save failed" + (why.error ? ": " + why.error : "");
+      return;
+    }
     idleFill(await r.json());
     el("idle-status").textContent = "saved";
     setTimeout(() => idlePreview(idleData), 1500);
@@ -674,6 +685,14 @@ class WebUIManager:
         self.stop()
 
 
+def _parse_authority(value: str) -> tuple[str, int] | None:
+    """(host, port) of a Host header or an Origin's host part; None if malformed."""
+    match = _AUTHORITY_RE.fullmatch(value.strip())
+    if match is None:
+        return None
+    return match[1].lower(), int(match[2] or 80)
+
+
 def make_ui_server(
     port: int,
     state: AppState,
@@ -740,7 +759,52 @@ def make_ui_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _refusal(self) -> tuple[int, str] | None:
+            """Why this request did not come from our own page or a local script.
+
+            Any website the user visits can send requests here. A foreign Host
+            means DNS rebinding, which would let it read the answers too. The
+            port is not checked: it differs behind `ssh -L`.
+            """
+            hosts = self.headers.get_all("Host") or []
+            host = _parse_authority(hosts[0]) if len(hosts) == 1 else None
+            if host is None or host[0] not in LOOPBACK_HOSTS:
+                return 403, "unexpected Host header"
+            if self.command != "POST":
+                return None
+            for origin in self.headers.get_all("Origin") or []:
+                scheme, _, authority = origin.partition("://")
+                if scheme.lower() != "http" or _parse_authority(authority) != host:
+                    return 403, "cross-origin request"
+            # A page may send the other types without asking first (no preflight)
+            if self.headers.get_content_type() != "application/json":
+                return 415, "Content-Type must be application/json"
+            return None
+
+        def _refused(self) -> bool:
+            refusal = self._refusal()
+            if refusal is None:
+                return False
+            code, reason = refusal
+            log.warning("web ui: refused %s %r (%s)", self.command, self.path, reason)
+            self._send(code, "application/json", json.dumps({"error": reason}).encode())
+            # Closing with unread bytes resets the connection, and the client may
+            # lose the answer with it
+            try:
+                left = min(int(self.headers.get("Content-Length") or 0), REFUSED_BODY_MAX)
+                self.connection.settimeout(REFUSED_BODY_TIMEOUT)
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except (OSError, ValueError):
+                pass
+            return True
+
         def do_GET(self) -> None:
+            if self._refused():
+                return
             # self.path keeps the query string ("/art?t=..."): match on the
             # route alone or every cache-busted /art request falls to 404
             route = self.path.split("?", 1)[0]
@@ -792,6 +856,8 @@ def make_ui_server(
                 self.send_error(404)
 
         def do_POST(self) -> None:
+            if self._refused():
+                return
             route = self.path.split("?", 1)[0]
             if route not in ("/config", "/idle-config", "/buttons"):
                 self.send_error(404)
@@ -811,8 +877,8 @@ def make_ui_server(
                     return
                 try:
                     idle_config.set(data)
-                except ValueError:
-                    self._send(400, "application/json", b'{"error": "invalid fields"}')
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode())
                     return
                 if on_idle_change is not None:
                     on_idle_change()

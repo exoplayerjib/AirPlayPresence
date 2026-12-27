@@ -1,15 +1,22 @@
 # Compose definition for running AirPlayPresence in the background (Docker or Podman).
 #
+# Create the two mounted folders first: Docker would create them owned by root. `env` is
+# needed because bash does not let you assign UID.
+#
 # Quick start (Docker):
-#   UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build
+#
+#   mkdir -p .run "${XDG_CONFIG_HOME:-$HOME/.config}/airplay-presence"
+#   env UID="$(id -u)" GID="$(id -g)" DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build
 #
 # Quick start (rootless Podman):
 #   Uncomment `userns_mode: keep-id` below (Docker does not support keep-id), or
 #   run `./airplaypresence start -d -- --web-ui` which handles Podman and Docker automatically.
 #
-#   XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-#   DISCORD_CLIENT_ID=YOUR_APP_ID \
-#   podman compose up -d --build
+#   mkdir -p .run "${XDG_CONFIG_HOME:-$HOME/.config}/airplay-presence"
+#   env UID="$(id -u)" GID="$(id -g)" \
+#     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+#     DISCORD_CLIENT_ID=YOUR_APP_ID \
+#     podman compose up -d --build
 
 services:
   airplay-presence:

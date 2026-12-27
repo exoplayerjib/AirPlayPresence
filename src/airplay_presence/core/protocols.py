@@ -42,14 +42,17 @@ class ProgressService(Protocol):
 
     def set(self, position: float, duration: float) -> None: ...
 
+    def begin_track(self) -> None: ...
+
+    def resume(self) -> None: ...
+
     def seek_base(self, max_age: float) -> tuple[float, float] | None: ...
 
-    def stale(self, timeout: float) -> bool: ...
+    def stale(self, timeout: float, audio_stopped: bool = False) -> bool: ...
 
     def snapshot(
         self,
         max_age: float | None = None,
-        min_at: float | None = None,
         raw: bool = False,
     ) -> tuple[float, float] | None: ...
 
@@ -90,6 +93,9 @@ class PresenceConfigStore(Protocol):
 
 class IdleConfigStore(Protocol):
     path: Path
+
+    @property
+    def revision(self) -> int: ...
 
     def get(self) -> dict: ...
 

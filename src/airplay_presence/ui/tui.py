@@ -1279,6 +1279,7 @@ class AirPlayPresenceApp(App[None]):
             "waiting for tunnel": "warn",
             "connecting": "warn",
             "reconnecting": "warn",
+            "disconnected": "warn",
             "rejected client ID": "error",
         }.get(dstatus, "dim")
         if self.gated:
@@ -2036,7 +2037,8 @@ class AirPlayPresenceApp(App[None]):
             url = webui.launch()
         except Exception as exc:
             log.exception("launching the web UI failed")
-            self.notify(f"web UI failed: {exc}", severity="error")
+            # markup=False: exception text and paths may contain "[...]"
+            self.notify(f"web UI failed: {exc}", severity="error", markup=False)
             return
         if url:
             suffix = "" if getattr(webui, "browser_allowed", True) else " (browser disabled)"
@@ -2047,6 +2049,7 @@ class AirPlayPresenceApp(App[None]):
                 + (f" ({webui.last_error})" if webui.last_error else ""),
                 severity="error",
                 timeout=6,
+                markup=False,
             )
 
     def action_stop_webui(self) -> None:
@@ -2991,8 +2994,8 @@ class IdlePresenceScreen(ModalScreen[None]):
             return
         try:
             config.set(self._collect())
-        except ValueError:
-            self.app.notify("could not save: invalid values", severity="error")
+        except ValueError as exc:
+            self.app.notify(f"could not save: {exc}", severity="error", markup=False)
             return
         self._seen_rev = int(getattr(config, "revision", 0))
         self._external_notice = False
@@ -3024,7 +3027,7 @@ class IdlePresenceScreen(ModalScreen[None]):
         threading.Thread(
             target=copy_to_system_clipboard, args=(text,), daemon=True, name="clipboard"
         ).start()
-        self.app.notify(f"copied {text}", timeout=3)
+        self.app.notify(f"copied {text}", timeout=3, markup=False)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id or ""
@@ -3446,8 +3449,9 @@ class CoverArtCacheScreen(ModalScreen[None]):
         table.clear()
         for row in rows:
             table.add_row(
-                row["title"][:32],
-                row["artist"][:24],
+                # plain str cells are parsed as markup: "[feat. X]" would vanish
+                Text(row["title"][:32]),
+                Text(row["artist"][:24]),
                 row["source"],
                 fmt_ago(row["age"]),
                 fmt_time(row["ttl_left"]),
@@ -3496,7 +3500,7 @@ class CoverArtCacheScreen(ModalScreen[None]):
         threading.Thread(
             target=copy_to_system_clipboard, args=(text,), daemon=True, name="clipboard"
         ).start()
-        self.app.notify(f"copied {text[:48]}", timeout=3)
+        self.app.notify(f"copied {text[:48]}", timeout=3, markup=False)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id or ""

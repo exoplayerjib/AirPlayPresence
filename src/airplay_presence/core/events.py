@@ -24,6 +24,15 @@ class ProgressUpdated:
 
 @dataclass(frozen=True)
 class PlaybackStateChanged:
+    """Playback state as seen by the receiver.
+
+    - ``playing``: the first audio packet arrived, or packets resumed after ``paused``
+    - ``paused``: packets stopped (2s after a FLUSH, 5s otherwise)
+    - ``flushed``: the sender sent a FLUSH. Seeks and skips do that as well as
+      pauses, so on its own it says nothing about whether playback stopped
+    - ``stopped``: the connection ended
+    """
+
     state: str  # "playing" | "paused" | "stopped" | "flushed"
 
 

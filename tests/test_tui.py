@@ -6,11 +6,13 @@ import threading
 import pytest
 
 from textual.widgets import Checkbox, Input, Select, Static
+from textual.widgets._toast import Toast
 
 from airplay_presence.artwork import ArtworkService, InMemoryLocalArtSource
 from airplay_presence.config import IdlePresenceConfig, PresenceConfig
 from airplay_presence.playback import ProgressTracker, SessionStore
 from airplay_presence.presence import PresenceService
+from airplay_presence.ui import tui
 from airplay_presence.ui.ringlog import RingBufferHandler
 from airplay_presence.ui.tui import (
     AirPlayPresenceApp,
@@ -315,3 +317,142 @@ async def test_tui_detach_button_and_quit_behavior(tmp_path):
     assert app4.detached is False
     assert quit_calls4 == ["quit"]
     assert ctx4.stop_event.is_set() is True
+
+
+def _screen_text(app) -> str:
+    """The rows as they are drawn, i.e. after any markup was parsed."""
+    return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "artist"),
+    [
+        ("Song [feat. X]", "Artist [live]"),
+        ("Bold [/b] Song", "Band [/b]"),
+    ],
+)
+async def test_art_cache_shows_brackets_in_track_names_literally(tmp_path, title, artist):
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    assert ctx.artwork.try_local_url({"title": title, "artist": artist, "album": "Wave"})
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.pause()
+        await pilot.press("c")
+        await pilot.pause()
+        assert app.fatal_error is None
+        assert isinstance(app.screen, CoverArtCacheScreen)
+        text = _screen_text(app)
+        assert title in text
+        assert artist in text
+
+
+class _FailingWebUI:
+    """Web UI stand-in whose launch raises, or only leaves `last_error` behind."""
+
+    enabled = True
+    running = False
+    browser_allowed = True
+    port = 8080
+    url = "http://127.0.0.1:8080"
+
+    def __init__(self, exc: Exception | None = None, last_error: str | None = None) -> None:
+        self._exc = exc
+        self.last_error = last_error
+
+    def launch(self) -> str | None:
+        if self._exc is not None:
+            raise self._exc
+        return None
+
+
+class _FixedArtSource:
+    """Search source that answers every lookup with the same URL."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    def lookup(self, title: str, artist: str) -> str:
+        return self._url
+
+
+async def _toast_text(app, pilot) -> str:
+    # a toast is mounted a few messages after notify()
+    for _ in range(3):
+        await pilot.pause()
+    assert app.fatal_error is None
+    return "\n".join(toast.render().plain for toast in app.screen.query(Toast))
+
+
+@pytest.mark.asyncio
+async def test_web_ui_launch_exception_toast_is_not_parsed_as_markup(tmp_path):
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    ctx.webui = _FailingWebUI(exc=OSError("no such file: /srv/[b]music[/b]/[/b]"))
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 36), notifications=True) as pilot:
+        await pilot.pause()
+        await pilot.press("w")
+        text = await _toast_text(app, pilot)
+        assert "web UI failed: no such file: /srv/[b]music[/b]/[/b]" in text
+
+
+@pytest.mark.asyncio
+async def test_web_ui_bind_error_toast_is_not_parsed_as_markup(tmp_path):
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    ctx.webui = _FailingWebUI(last_error="refused by [b]policy[/b] [/b]")
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 36), notifications=True) as pilot:
+        await pilot.pause()
+        await pilot.press("w")
+        text = await _toast_text(app, pilot)
+        assert "could not bind port 8080 (refused by [b]policy[/b] [/b])" in text
+
+
+@pytest.mark.asyncio
+async def test_copied_idle_path_toast_is_not_parsed_as_markup(tmp_path, monkeypatch):
+    monkeypatch.setattr(tui, "copy_to_system_clipboard", lambda text: True)
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    # "[b]" followed by a separator reads as a stray closing tag further along
+    path = tmp_path / "[b]" / "[" / "b]" / "idle-presence.conf"
+    ctx.idle_config = IdlePresenceConfig(path)
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 50), notifications=True) as pilot:
+        await pilot.pause()
+        await pilot.press("i")
+        await pilot.pause()
+        assert isinstance(app.screen, IdlePresenceScreen)
+        app.screen.action_copy_path()
+        assert f"copied {path}" in await _toast_text(app, pilot)
+
+
+@pytest.mark.asyncio
+async def test_copied_art_url_toast_is_not_parsed_as_markup(tmp_path, monkeypatch):
+    monkeypatch.setattr(tui, "copy_to_system_clipboard", lambda text: True)
+    ctx, _config, _idle_config, _state = _make_ctx(tmp_path)
+    url = "https://art.example/[b]x[/b]/[/b].jpg"
+    ctx.artwork = ArtworkService(InMemoryLocalArtSource(ctx.tunnel), deezer=_FixedArtSource(url))
+    assert ctx.artwork.url_for({"title": "Pulse", "artist": "Synth"}, wait=False) == url
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 50), notifications=True) as pilot:
+        await pilot.pause()
+        await pilot.press("c")
+        await pilot.pause()
+        app.screen.action_copy_row()
+        assert f"copied {url}" in await _toast_text(app, pilot)
+
+
+@pytest.mark.asyncio
+async def test_refused_custom_presence_save_says_why(tmp_path):
+    ctx, _config, idle_config, _state = _make_ctx(tmp_path)
+    before = idle_config.get()
+    app = AirPlayPresenceApp(ctx)
+    async with app.run_test(size=(120, 50), notifications=True) as pilot:
+        await pilot.pause()
+        await pilot.press("i")
+        await pilot.pause()
+        assert isinstance(app.screen, IdlePresenceScreen)
+        app.screen.query_one("#idle-image", Input).value = "https://cdn.example/" + "x" * 280
+        app.screen.action_save()
+        text = await _toast_text(app, pilot)
+        assert "image URL is 300 characters long, the limit is 256" in " ".join(text.split())
+    assert idle_config.get() == before

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 
+from ..constants import DISCORD_IMAGE_LIMIT
 from ..core.clock import Clock, SystemClock
 
 _image_nonce = itertools.count(1)
@@ -17,7 +18,8 @@ class ImageUrlNonce:
 
     Keeps the same nonced URL while the resolved image is unchanged and
     re-stamps only when it changes (track/art/tunnel) or after ``refresh``
-    seconds.
+    seconds. A URL with no room left for the nonce goes out without it: one
+    character over ``DISCORD_IMAGE_LIMIT`` and Discord rejects the activity.
     """
 
     def __init__(self, refresh: float, clock: Clock | None = None) -> None:
@@ -34,6 +36,7 @@ class ImageUrlNonce:
             now = self._clock.monotonic()
         if raw != self._raw or self._url is None or now - self._at >= self.refresh:
             self._raw = raw
-            self._url = fresh_image_url(raw)
+            nonced = fresh_image_url(raw)
+            self._url = nonced if len(nonced) <= DISCORD_IMAGE_LIMIT else raw
             self._at = now
         return self._url

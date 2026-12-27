@@ -71,7 +71,14 @@ airplaypresence start --build -- --itunes-art # force rebuild and pass extra app
 airplaypresence start -- --dry-run            # test without Discord
 ```
 
-For Compose-managed background runs, see [compose.yaml](compose.yaml) (`UID=$(id -u) GID=$(id -g) DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build`). Containers started with Compose also run `--daemon` so `./airplaypresence attach` works against them.
+For Compose-managed background runs, see [compose.yaml](compose.yaml), which also covers Podman:
+
+```bash
+mkdir -p .run "${XDG_CONFIG_HOME:-$HOME/.config}/airplay-presence"
+env UID="$(id -u)" GID="$(id -g)" DISCORD_CLIENT_ID=YOUR_APP_ID docker compose up -d --build
+```
+
+The first line matters: Docker creates missing mount folders owned by root, and the container could then not write to them. Containers started with Compose also run `--daemon` so `./airplaypresence attach` works against them.
 
 ### Firewall (important!)
 
@@ -167,6 +174,8 @@ The page at `http://127.0.0.1:8080` (press **W** in the terminal UI, or launch w
 
 Changes apply live and are saved to `~/.config/airplay-presence/config.json`.
 
+The page only answers requests addressed to `127.0.0.1`, `localhost` or `[::1]` (any port, so `ssh -L` works), and only saves requests from the page itself. Scripts can still `POST` to it, but must send `Content-Type: application/json`.
+
 ### Custom buttons
 
 The web UI's **"Custom buttons"** panel (same settings as **B** in the terminal UI) adds up to two Rich Presence buttons to `config.json`:
@@ -183,7 +192,7 @@ The web UI's **"Custom buttons"** panel (same settings as **B** in the terminal 
 - `enabled` — show this activity instead of clearing Discord while stopped, paused, or waiting for the tunnel. Off by default. While it is on, Discord connects at startup even before the cover-art tunnel is ready (real tracks still wait for the tunnel or **A**).
 - `activity_type` — `listening`, `playing`, `watching` or `competing`.
 - `name` / `details` / `state` / `large_text` — the four lines (2–128 characters each; blank lines are omitted).
-- `image` — a public `https://` URL, a Discord Developer Portal asset key (both work immediately), or a local png/jpg/gif/webp path. Local files ride the cover-art tunnel's `/idle-art` route and appear once the tunnel is ready.
+- `image` — a public `https://` URL, a Discord Developer Portal asset key (both work immediately), or a local png/jpg/gif/webp path. Discord takes at most 256 characters for a URL or asset key; a longer one is refused, not shortened. Local files ride the cover-art tunnel's `/idle-art` route and appear once the tunnel is ready.
 - `status_display` — `name`, `details` or `state`: which line the member list shows.
 - `show_timer` — keep an elapsed timer running while the custom presence is shown.
 

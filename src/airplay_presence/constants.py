@@ -5,6 +5,10 @@ import re
 from pypresence import ActivityType, StatusDisplayType
 
 FIELD_LIMIT = 128
+# Discord's documented cap for an activity image (asset key or URL, nonce included)
+DISCORD_IMAGE_LIMIT = 256
+# A local image path never reaches Discord, so only PATH_MAX bounds it
+IMAGE_PATH_LIMIT = 4096
 ART_TTL = 60 * 60
 ART_NONCE_REFRESH = 60.0
 TUNNEL_URL_SCRAPE_TIMEOUT = 30.0

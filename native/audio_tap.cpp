@@ -1,5 +1,6 @@
 /**
- * Passive PCM tap + spectrum analyser for the terminal visualizer.
+ * Passive PCM tap + spectrum analyser for the terminal visualizer, and the
+ * error reports of the pipelines it is attached to.
  *
  * Copyright (C) 2026 AirPlayPresence contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -14,6 +15,8 @@
 #include <atomic>
 #include <cmath>
 #include <complex>
+#include <stdexcept>
+#include <thread>
 
 namespace {
 
@@ -220,6 +223,32 @@ GstPadProbeReturn on_probe(GstPad *pad, GstPadProbeInfo *info, gpointer /*data*/
     return GST_PAD_PROBE_OK;
 }
 
+/**
+ * Runs on whichever thread posts the message, often a streaming thread that a
+ * state change is about to join: it may only take note, never log or restart.
+ */
+GstBusSyncReply on_bus_message(GstBus * /*bus*/, GstMessage *message, gpointer /*data*/) {
+    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+        GError *error = nullptr;
+        gchar *debug = nullptr;
+        gst_message_parse_error(message, &error, &debug);
+        try {
+            std::string text = std::string(GST_MESSAGE_SRC_NAME(message)) + ": " +
+                               (error ? error->message : "unknown error");
+            if (debug && *debug) {
+                text += std::string(" (") + debug + ")";
+            }
+            std::replace(text.begin(), text.end(), '\n', ' ');
+            PipelineErrors::instance().record(std::move(text));
+        } catch (...) {
+        }
+        g_clear_error(&error);
+        g_free(debug);
+    }
+    gst_message_unref(message);  // GST_BUS_DROP leaves this to the handler
+    return GST_BUS_DROP;
+}
+
 }  // namespace
 
 AudioTap::AudioTap() : ring_(kRingFrames * 2, 0.0f) {}
@@ -301,11 +330,34 @@ bool AudioTap::spectrum(int bands, std::vector<float> &left, std::vector<float> 
     return true;
 }
 
+PipelineErrors &PipelineErrors::instance() {
+    static PipelineErrors *errors = new PipelineErrors();  // leaked like the tap
+    return *errors;
+}
+
+void PipelineErrors::record(std::string text) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // One failure posts several errors, and the first one names the cause.
+    if (text_.empty()) {
+        text_ = std::move(text);
+    }
+    failed_.store(true);
+}
+
+std::string PipelineErrors::take() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string text;
+    text.swap(text_);
+    return text;
+}
+
 /**
  * Stand-in for gst_parse_launch() inside UxPlay's audio_renderer.c (renamed by
  * a compile definition in CMakeLists.txt, so the submodule stays unmodified).
  * Builds the very same pipeline, then watches the audio entering the volume
  * element: before it, so the bars do not shrink when the phone volume does.
+ * Its bus gets a reader too: "level" alone posts ten messages a second, which
+ * would otherwise queue up for as long as audio plays.
  */
 extern "C" GstElement *airplay_tap_parse_launch(const gchar *description, GError **error) {
     GstElement *pipeline = gst_parse_launch(description, error);
@@ -322,5 +374,35 @@ extern "C" GstElement *airplay_tap_parse_launch(const gchar *description, GError
         }
         gst_object_unref(volume);
     }
+    if (GstBus *bus = gst_element_get_bus(pipeline)) {
+        gst_bus_set_sync_handler(bus, on_bus_message, nullptr, nullptr);
+        gst_object_unref(bus);
+    }
     return pipeline;
+}
+
+std::pair<int, std::string> run_test_pipeline(const std::string &description, double seconds) {
+    GError *error = nullptr;
+    GstElement *pipeline = airplay_tap_parse_launch(description.c_str(), &error);
+    if (error) {
+        const std::string reason = error->message;
+        g_clear_error(&error);
+        if (pipeline) {
+            gst_object_unref(pipeline);
+        }
+        throw std::invalid_argument(reason);
+    }
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    int pending = 0;
+    GstBus *bus = gst_element_get_bus(pipeline);
+    while (GstMessage *message = gst_bus_pop(bus)) {
+        gst_message_unref(message);
+        ++pending;
+    }
+    gst_object_unref(bus);
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(pipeline);
+    PipelineErrors::instance().clear_failed();
+    return {pending, PipelineErrors::instance().take()};
 }

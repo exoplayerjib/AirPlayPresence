@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
+from pathlib import Path
+
 import pytest
 
+from airplay_presence.artwork import idle_image_target, read_idle_image
 from airplay_presence.config import (
     IdlePresenceConfig,
     PresenceConfig,
@@ -15,6 +20,9 @@ from airplay_presence.config import (
 from airplay_presence.constants import (
     DEFAULT_CONFIG,
     DEFAULT_IDLE_CONFIG,
+    DISCORD_IMAGE_LIMIT,
+    FIELD_LIMIT,
+    IMAGE_PATH_LIMIT,
     ROTATION_MAX_INTERVAL,
     ROTATION_MIN_INTERVAL,
 )
@@ -109,3 +117,95 @@ def test_idle_config_roundtrip_and_reload(tmp_path):
     assert idle.reload_if_changed() is True
     assert idle.get()["details"] == "Away"
     assert idle.revision == rev0 + 2
+
+
+def _long(prefix: str, length: int) -> str:
+    return prefix + "x" * (length - len(prefix))
+
+
+def _hand_edit(path: Path, image: str, **extra) -> None:
+    before = path.stat().st_mtime_ns
+    path.write_text(render_idle_config({**DEFAULT_IDLE_CONFIG, "image": image, **extra}))
+    os.utime(path, ns=(before + 1_000_000, before + 1_000_000))
+
+
+@pytest.mark.parametrize("image", [
+    _long("https://cdn.example/a.png?ex=1&sig=", 202),
+    _long("https://cdn.example/a.png?ex=1&sig=", DISCORD_IMAGE_LIMIT),
+    _long("asset_", DISCORD_IMAGE_LIMIT),
+    _long("/home/user/pictures/", 200) + "/" + "y" * 200 + ".png",
+    ("/" + "d" * 99) * 40 + "/" + "z" * (IMAGE_PATH_LIMIT - 4005) + ".png",
+], ids=["signed-url", "url-at-limit", "asset-at-limit", "path", "path-at-limit"])
+def test_idle_image_survives_save_and_reload(tmp_path, image):
+    path = tmp_path / "idle-presence.conf"
+    idle = IdlePresenceConfig(path)
+    assert idle.set({"enabled": True, "image": image})["image"] == image
+    assert IdlePresenceConfig(path).get()["image"] == image
+
+
+@pytest.mark.parametrize("image, limit", [
+    (_long("https://cdn.example/a.png?sig=", DISCORD_IMAGE_LIMIT + 1), DISCORD_IMAGE_LIMIT),
+    (_long("asset_", DISCORD_IMAGE_LIMIT + 1), DISCORD_IMAGE_LIMIT),
+    (_long("/pictures/", IMAGE_PATH_LIMIT + 1), IMAGE_PATH_LIMIT),
+    (_long("~/pictures/", IMAGE_PATH_LIMIT + 1), IMAGE_PATH_LIMIT),
+], ids=["url", "asset", "path", "home-path"])
+def test_overlong_idle_image_is_rejected_and_not_saved(tmp_path, image, limit):
+    path = tmp_path / "idle-presence.conf"
+    idle = IdlePresenceConfig(path)
+    idle.set({"enabled": True, "image": "https://cdn.example/ok.png"})
+    stored, content, revision = idle.get(), path.read_bytes(), idle.revision
+
+    with pytest.raises(ValueError, match=rf"image.*{len(image)}.*{limit}"):
+        idle.set({"enabled": True, "image": image})
+    assert idle.get() == stored
+    assert idle.revision == revision
+    assert path.read_bytes() == content
+
+
+def test_text_lines_are_still_cut_to_the_field_limit():
+    saved = parse_idle_config(f"name = {'n' * 200}\nlarge_text = {'t' * 200}\n")
+    assert len(saved["name"]) == len(saved["large_text"]) == FIELD_LIMIT
+
+
+def test_odd_idle_images_can_always_be_classified(monkeypatch):
+    # The coordinator, the TUI and the web UI classify the stored value unguarded
+    unknown_home = "~no-such-user-here/idle.png"
+    assert parse_idle_config(f"image = {unknown_home}\n")["image"] == unknown_home
+    assert idle_image_target(unknown_home)[0] == "local"
+    assert read_idle_image(unknown_home) is None
+
+    def too_long(self, **_kwargs):
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    # Path.exists() raises for names over 255 bytes before Python 3.14
+    monkeypatch.setattr(Path, "exists", too_long)
+    asset = _long("asset_", DISCORD_IMAGE_LIMIT)
+    assert parse_idle_config(f"image = {asset}\n")["image"] == asset
+    assert idle_image_target(asset) == ("asset", None)
+
+
+def test_invalid_hand_edit_is_reported_once_and_left_alone(tmp_path, caplog):
+    path = tmp_path / "idle-presence.conf"
+    idle = IdlePresenceConfig(path)
+    idle.set({"enabled": True, "name": "Away", "image": "my_asset"})
+    good, revision = idle.get(), idle.revision
+
+    _hand_edit(path, _long("https://cdn.example/", 300), name="Broken")
+    content = path.read_bytes()
+    with caplog.at_level(logging.WARNING, logger="airplay-presence"):
+        assert [idle.reload_if_changed() for _ in range(5)] == [False] * 5
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1
+    assert str(path) in warnings[0] and "300" in warnings[0] and str(DISCORD_IMAGE_LIMIT) in warnings[0]
+    assert idle.get() == good and idle.revision == revision
+    assert path.read_bytes() == content
+
+    # Starting up on the same file neither rewrites it nor fails
+    assert IdlePresenceConfig(path).get() == DEFAULT_IDLE_CONFIG
+    assert path.read_bytes() == content
+
+    # Fixing the file picks it up again
+    _hand_edit(path, "https://cdn.example/fixed.png", name="Fixed")
+    assert idle.reload_if_changed() is True
+    assert idle.get()["name"] == "Fixed"
+    assert idle.get()["image"] == "https://cdn.example/fixed.png"
