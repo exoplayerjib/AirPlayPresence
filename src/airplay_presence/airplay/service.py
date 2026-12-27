@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 
+from ..constants import SPECTRUM_MAX_BANDS
 from ..core.bus import EventBus
 from ..core.events import (
     ClientConnectionChanged,
@@ -78,6 +79,9 @@ class AirPlayComponent:
     @property
     def port(self) -> int | None:
         return self._backend.port
+
+    def spectrum(self, bands: int) -> tuple[list[float], list[float]] | None:
+        return self._backend.spectrum(max(1, min(SPECTRUM_MAX_BANDS, int(bands))))
 
     def start(self) -> None:
         self.dead_event.clear()

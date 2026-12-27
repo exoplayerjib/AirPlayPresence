@@ -84,6 +84,14 @@ class NativeAirPlayBackend:
         if self._server is not None:
             self._server.set_audio_delay_ms(self._audio_delay_ms)
 
+    def spectrum(self, bands: int) -> tuple[list[float], list[float]] | None:
+        """(left, right) band magnitudes of the audio sounding now, if any."""
+        if self._server is None:
+            return None
+        from .._airplay import spectrum
+
+        return spectrum(bands)
+
     def start(self, callbacks: AirPlayCallbacks) -> None:
         from .._airplay import NativeAirPlayServer
 
@@ -150,6 +158,10 @@ class FileReplayBackend:
 
     @property
     def port(self) -> int | None:
+        return None
+
+    def spectrum(self, bands: int) -> None:
+        """Replayed files carry no audio."""
         return None
 
     def set_text_metadata_callback(self, callback: Callable[[str], None] | None) -> None:

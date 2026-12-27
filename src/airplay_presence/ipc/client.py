@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..constants import SPECTRUM_FPS
 from ..ui.ringlog import LogLine
 from .protocol import (
     DEFAULT_CONTROL_SOCKET,
@@ -436,6 +437,68 @@ class _RemoteIdleConfig:
         return bool(res.get("changed"))
 
 
+class _RemoteSpectrum:
+    """Streams visualizer frames over a connection of its own.
+
+    The UI thread only ever picks up the newest frame: a busy daemon makes the
+    bars stutter instead of freezing the terminal, and frames never queue behind
+    (or in front of) the snapshot/control calls on the main connection.
+    """
+
+    IDLE_AFTER = 1.0
+
+    def __init__(self, socket_path: Path) -> None:
+        self._client = ControlClient(socket_path, timeout=1.0)
+        self._wanted = threading.Event()
+        self._closed = False
+        self._thread: threading.Thread | None = None
+        self._bands = 0
+        self._asked_at = 0.0
+        self._levels: tuple[list[float], list[float]] | None = None
+
+    def __call__(self, bands: int) -> tuple[list[float], list[float]] | None:
+        if self._closed:
+            return None
+        self._bands = int(bands)
+        self._asked_at = time.monotonic()
+        self._wanted.set()
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="spectrum-feed", daemon=True
+            )
+            self._thread.start()
+        return self._levels
+
+    def close(self) -> None:
+        self._closed = True
+        self._wanted.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=2.0)
+        self._client.close()
+
+    def _run(self) -> None:
+        while True:
+            self._wanted.wait()
+            if self._closed:
+                return
+            started = time.monotonic()
+            if started - self._asked_at > self.IDLE_AFTER:
+                self._levels = None
+                self._wanted.clear()
+                continue
+            try:
+                levels = self._client.call("spectrum", {"bands": self._bands}).get("levels")
+            except (DaemonUnavailableError, RpcError, ValueError) as exc:
+                # The main connection notices a stopped daemon; nothing to add here.
+                log.debug("visualizer feed stopped: %s", exc)
+                self._levels = None
+                self._closed = True
+                return
+            self._levels = (levels[0], levels[1]) if levels else None
+            time.sleep(max(0.0, 1.0 / SPECTRUM_FPS - (time.monotonic() - started)))
+
+
 class RemoteUiSession:
     """Maintains remote proxy objects synced against a daemon ControlServer."""
 
@@ -454,6 +517,7 @@ class RemoteUiSession:
         self.webui = _RemoteWebUI(client)
         self.mpris = _RemoteMpris()
         self.airplay_handle = _RemoteAirPlayHandle()
+        self.spectrum = _RemoteSpectrum(client.socket_path)
         self.config = _RemotePresenceConfig(client, Path("config.json"))
         self.idle_config = _RemoteIdleConfig(client, Path("idle-presence.conf"))
 
@@ -534,6 +598,9 @@ class RemoteUiSession:
             return
         self._apply_snapshot(snap)
 
+    def close(self) -> None:
+        self.spectrum.close()
+
     def activate_discord(self, reason: str) -> bool:
         try:
             res = self.client.call("activate_discord", {"reason": reason})
@@ -564,6 +631,7 @@ class RemoteUiSession:
             webui=self.webui,
             mpris=self.mpris if self._has_mpris else None,
             uxplay=(self.airplay_handle, self.stop_event) if self._has_uxplay else None,
+            spectrum=self.spectrum if self._has_uxplay else None,
             local_art=self.local_art if self._has_local_art else None,
             config_path=self._config_path,
             cover_path=self._cover_path,

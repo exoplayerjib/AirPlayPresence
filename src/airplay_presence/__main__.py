@@ -141,7 +141,10 @@ def _run_attach(args) -> int:
             if sig is not None:
                 signal.signal(sig, _detach_on_signal)
 
-        app.run()
+        try:
+            app.run()
+        finally:
+            session.close()
         if app.fatal_error is not None:
             print(f"error: terminal UI failed: {app.fatal_error}", file=sys.stderr)
             return 1
@@ -246,6 +249,7 @@ def main() -> int:
                     webui=container.webui,
                     mpris=container.mpris,
                     uxplay=None if args.no_uxplay else container.airplay.tui_handle(),
+                    spectrum=None if args.no_uxplay else container.airplay.spectrum,
                     local_art=container.local_art,
                     config_path=container.config_path,
                     cover_path=container.image_path,

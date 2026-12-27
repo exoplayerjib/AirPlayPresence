@@ -101,5 +101,7 @@ DEFAULT_IDLE_CONFIG = {
 RING_CAPACITY = 2000
 TUI_TICK = 0.25
 TUI_COMPACT_WIDTH = 100
+SPECTRUM_FPS = 30
+SPECTRUM_MAX_BANDS = 256
 LOG_LEVEL_OPTIONS = ("all", "info", "warning", "error", "debug")
 TUNNEL_GATE_REASON = "cover-art tunnel is ready"

@@ -5,6 +5,7 @@ import os
 import socket
 import stat
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,6 +39,14 @@ class _FakeAirPlayHandle:
 
 
 class _FakeAirPlay:
+    def __init__(self) -> None:
+        self.levels: tuple[list[float], list[float]] | None = None
+        self.asked: list[int] = []
+
+    def spectrum(self, bands: int):
+        self.asked.append(bands)
+        return self.levels
+
     def tui_handle(self):
         return (_FakeAirPlayHandle(), threading.Event())
 
@@ -304,5 +313,71 @@ async def test_remote_tui_exits_cleanly_when_daemon_stops(tmp_path):
         assert app.quit_requested is False
         assert app.fatal_error is None
     finally:
+        client.close()
+        server.shutdown()
+
+
+def test_remote_spectrum_streams_frames_and_stops_when_unwatched(tmp_path):
+    sock_path = _short_socket_path(tmp_path)
+    container, ring, _events = _make_daemon(tmp_path)
+    container.airplay.levels = ([0.1234567, 0.5], [0.25, 0.75])
+    server = ControlServer(sock_path, container, ring)
+    server.start()
+    client = ControlClient(sock_path, timeout=2.0)
+    session = RemoteUiSession(client)
+
+    def wait_for(predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    try:
+        session.connect()
+        feed = session.build_ui_context().spectrum
+        assert feed is session.spectrum
+        assert container.airplay.asked == []  # nothing is computed until someone watches
+
+        assert wait_for(lambda: feed(2) == ([0.12346, 0.5], [0.25, 0.75]))
+        assert set(container.airplay.asked) == {2}
+
+        # Silence is passed through as None
+        container.airplay.levels = None
+        assert wait_for(lambda: feed(2) is None)
+
+        # Nobody asks any more (hidden, paused): the feed goes quiet by itself
+        feed.IDLE_AFTER = 0.05
+        time.sleep(0.2)
+        count = len(container.airplay.asked)
+        time.sleep(0.2)
+        assert len(container.airplay.asked) == count
+        container.airplay.levels = ([1.0, 1.0], [1.0, 1.0])
+        assert wait_for(lambda: feed(2) == ([1.0, 1.0], [1.0, 1.0]))
+    finally:
+        session.close()
+        client.close()
+        server.shutdown()
+    assert session.spectrum(2) is None  # closed: never touches the socket again
+    assert not any(t.name == "spectrum-feed" for t in threading.enumerate())
+
+
+def test_remote_spectrum_survives_a_daemon_that_cannot_provide_it(tmp_path):
+    sock_path = _short_socket_path(tmp_path)
+    container, ring, _events = _make_daemon(tmp_path)
+    del container.airplay  # any RPC failure must only cost the visualizer
+    server = ControlServer(sock_path, container, ring)
+    server.start()
+    client = ControlClient(sock_path, timeout=2.0)
+    session = RemoteUiSession(client)
+    try:
+        assert session.spectrum(4) is None
+        session.spectrum._thread.join(timeout=3.0)
+        assert not session.spectrum._thread.is_alive()
+        assert session.spectrum(4) is None
+        assert client.call("ping") == {"ok": True}
+    finally:
+        session.close()
         client.close()
         server.shutdown()

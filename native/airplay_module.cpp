@@ -32,6 +32,7 @@
 #include "logger.h"
 #include "raop.h"
 #include "audio_renderer.h"
+#include "audio_tap.h"
 
 namespace py = pybind11;
 
@@ -41,6 +42,7 @@ constexpr double kSampleRate = 44100.0;
 constexpr double kDbLow = -30.0;
 constexpr double kDbHigh = 0.0;
 constexpr double kMaxAudioDelayMs = 1000.0;
+constexpr int kMaxSpectrumBands = 512;
 
 int64_t validate_audio_delay_ms_to_ns(double delay_ms) {
     if (!std::isfinite(delay_ms) || std::abs(delay_ms) > kMaxAudioDelayMs) {
@@ -93,6 +95,41 @@ bool ensure_gstreamer_init() {
     }
     g_gst_initialized = true;
     return true;
+}
+
+/** Current (left, right) band magnitudes, or None while nothing is sounding. */
+py::object read_spectrum(int bands) {
+    if (bands < 1 || bands > kMaxSpectrumBands) {
+        throw std::invalid_argument("bands must be in range 1..512");
+    }
+    std::vector<float> left;
+    std::vector<float> right;
+    bool sounding = false;
+    {
+        py::gil_scoped_release release;
+        sounding = AudioTap::instance().spectrum(bands, left, right);
+    }
+    if (!sounding) {
+        return py::none();
+    }
+    return py::make_tuple(std::move(left), std::move(right));
+}
+
+/** Test hook: feed interleaved stereo S16 PCM whose last frame is sounding now. */
+void feed_spectrum(const py::bytes &pcm, int rate) {
+    const std::string raw = pcm;
+    if (rate <= 0 || raw.size() % 4 != 0) {
+        throw std::invalid_argument("expected interleaved stereo S16 PCM and a positive rate");
+    }
+    std::vector<int16_t> samples(raw.size() / 2);
+    std::memcpy(samples.data(), raw.data(), raw.size());
+    std::vector<float> stereo(samples.size());
+    std::transform(samples.begin(), samples.end(), stereo.begin(),
+                   [](int16_t v) { return static_cast<float>(v) / 32768.0f; });
+    const size_t frames = stereo.size() / 2;
+    const auto length = std::chrono::duration_cast<AudioTap::SteadyClock::duration>(
+        std::chrono::duration<double>(static_cast<double>(frames) / rate));
+    AudioTap::instance().ingest(stereo.data(), frames, rate, AudioTap::SteadyClock::now() - length);
 }
 
 }  // namespace
@@ -412,7 +449,19 @@ private:
 
         auto teardown = [this]() {
             if (glib_loop_) {
-                g_main_loop_quit(glib_loop_);
+                // Quit from inside the loop: a direct g_main_loop_quit() is lost
+                // when stop() wins the race against the thread entering the loop,
+                // and the join below would then wait forever.
+                GSource *quit_src = g_idle_source_new();
+                g_source_set_callback(
+                    quit_src,
+                    [](gpointer loop) -> gboolean {
+                        g_main_loop_quit(static_cast<GMainLoop *>(loop));
+                        return G_SOURCE_REMOVE;
+                    },
+                    glib_loop_, nullptr);
+                g_source_attach(quit_src, glib_ctx_);
+                g_source_unref(quit_src);
             }
             if (loop_thread_.joinable()) {
                 loop_thread_.join();
@@ -837,6 +886,10 @@ private:
 
 PYBIND11_MODULE(_airplay, m) {
     m.doc() = "In-process AirPlay audio receiver wrapping UxPlay libairplay + GStreamer.";
+
+    m.def("spectrum", &read_spectrum, py::arg("bands"),
+          "Per-channel (left, right) band magnitudes of the audio playing now, or None.");
+    m.def("_feed_spectrum", &feed_spectrum, py::arg("pcm"), py::arg("rate"));
 
     py::class_<NativeAirPlayServer>(m, "NativeAirPlayServer")
         .def(

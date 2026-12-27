@@ -1,14 +1,16 @@
 """Textual terminal UI for airplay-presence.
 
 Layout (top to bottom): a status header with live service pills, an optional
-tunnel/presence banner, a centered now-playing hero with the main progress
-bar, two detail cards (Discord payload, session & services), a toggleable
+tunnel/presence banner, the now-playing player (titles, audio visualizer,
+progress), two detail cards (Discord payload, session & services), a toggleable
 interactive log pane (split or fullscreen), and a clickable action bar.
+`layout.py` decides what fits; `visualizer.py` draws the spectrum.
 
 The app never touches other threads' state directly: every value is read
 through plain snapshots (AppState.snapshot/payload, PresenceBridge.status,
 CloudflareTunnel.snapshot, ArtworkResolver.cache_entries, WebUIManager.state).
-All work runs in a single interval tick on the Textual thread.
+All of that runs in a single interval tick on the Textual thread; only the
+visualizer has a faster timer of its own, and only while music is playing.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, RichLog, Select, Static
 
@@ -52,21 +55,24 @@ from ..constants import (
 from ..artwork import idle_image_target, local_idle_image_ok
 from ..config import normalize_buttons_config, valid_source
 from ..presence import resolve_button, slot_value
+from .layout import Action, LayoutPlan, fit_actions, plan_layout
+from .theme import (
+    ACCENT,
+    ACCENT_SOFT,
+    BAR_BG,
+    CARD_BG,
+    DIM,
+    ERR,
+    FAINT,
+    LINE,
+    OK,
+    SURFACE,
+    TEXT,
+    WARN,
+)
+from .visualizer import SpectrumSource, SpectrumView
 
 log = logging.getLogger("airplay-presence")
-
-# palette (dark, Discord-adjacent)
-ACCENT = "#5865f2"
-ACCENT_SOFT = "#8b93ff"
-OK = "#23a55a"
-WARN = "#f0b232"
-ERR = "#f23f43"
-DIM = "#8b93a7"
-FAINT = "#5b6273"
-TEXT = "#e8eaf0"
-CARD_BG = "#14171f"
-SURFACE = "#0f1117"
-LINE = "#262b36"
 
 TONE_COLORS = {
     "ok": OK,
@@ -275,6 +281,7 @@ class UiContext:
     mpris: object | None = None
     uxplay: tuple | None = None
     local_art: object | None = None
+    spectrum: "SpectrumSource | None" = None
     stop_event: threading.Event | None = None
     activate_discord: "Callable[[str], bool] | None" = None
     on_tick: "Callable[[], None] | None" = None
@@ -285,79 +292,77 @@ class UiContext:
 
 
 class Pill(Static):
-    """Small colored `name · state` chip used by the header."""
+    """Small colored `● name state` chip used by the header."""
 
     def __init__(self, name: str, **kwargs) -> None:
         super().__init__("", **kwargs)
         self.pill_name = name
+        self.text = ""
+        self.tone = "dim"
         self._sig: tuple[str, str] | None = None
 
     def set(self, text: str, tone: str = "dim") -> None:
-        if (text, tone) == self._sig:
+        self.text, self.tone = text, tone
+
+    def width(self, detail: bool) -> int:
+        return len(f"● {self.pill_name}") + (len(self.text) + 1 if detail and self.text else 0)
+
+    def show(self, detail: bool) -> None:
+        text = self.text if detail else ""
+        if (text, self.tone) == self._sig:
             return
-        self._sig = (text, tone)
-        color = TONE_COLORS.get(tone, DIM)
-        label = Text()
-        label.append(f" {self.pill_name}", style=f"bold {color}")
+        self._sig = (text, self.tone)
+        color = TONE_COLORS.get(self.tone, DIM)
+        off = self.tone in ("dim", "faint")
+        label = Text(no_wrap=True)
+        label.append("○ " if off else "● ", style=FAINT if off else color)
+        label.append(self.pill_name, style=FAINT if off else TEXT)
         if text:
-            label.append(f" · {text}", style=TEXT if tone != "dim" else DIM)
-        label.append(" ")
+            label.append(f" {text}", style=color if self.tone in ("warn", "error") else DIM)
         self.update(label)
 
 
 class ProgressBlock(Static):
-    """The main, centered playback progress bar."""
+    """The main playback progress bar (half-cell resolution)."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__("", **kwargs)
-        self._position: float | None = None
-        self._duration: float | None = None
-        self._paused = False
-        self._idle = True
+        self._state: tuple = (None, None, False)
 
     def set_progress(
-        self,
-        position: float | None,
-        duration: float | None,
-        paused: bool = False,
-        idle: bool = False,
+        self, position: float | None, duration: float | None, paused: bool = False
     ) -> None:
-        current = (position, duration, paused, idle)
-        if current == (self._position, self._duration, self._paused, self._idle):
-            return
-        self._position, self._duration, self._paused, self._idle = current
-        self.refresh()
+        current = (position, duration, paused)
+        if current != self._state:
+            self._state = current
+            self.refresh()
 
     def render(self) -> Text:
-        width = max(12, self.size.width)
-        if self._idle or not self._duration:
-            bar = Text(no_wrap=True, overflow="crop")
-            bar.append("╌" * width, style=FAINT)
-            return bar
-        duration = self._duration
-        fraction = max(0.0, min(1.0, (self._position or 0.0) / duration))
-        filled = int(round(fraction * width))
-        filled = max(0, min(width, filled))
-        color = WARN if self._paused else ACCENT
+        position, duration, paused = self._state
+        width = max(1, self.size.width)
         bar = Text(no_wrap=True, overflow="crop")
-        if filled:
-            bar.append("█" * filled, style=f"bold {color}")
-        if filled < width:
-            rest = width - filled
-            if not self._paused and filled:
-                # a lighter "playhead" cell so the edge is easy to spot
-                bar.append("█", style=f"bold {ACCENT_SOFT}")
-                rest -= 1
-            if rest > 0:
-                bar.append("░" * rest, style="#262b36")
+        if not duration:
+            bar.append("━" * width, style=LINE)
+            return bar
+        fraction = max(0.0, min(1.0, (position or 0.0) / duration))
+        halves = round(fraction * width * 2)
+        filled, half = divmod(halves, 2)
+        bar.append("━" * filled, style=WARN if paused else ACCENT_SOFT)
+        if half:
+            bar.append("╸", style=WARN if paused else ACCENT_SOFT)
+        bar.append("━" * (width - filled - half), style=LINE)
         return bar
 
 
 class KeyValuePanel(Static):
-    """Auto-height label/value block (rich table, wraps long values)."""
+    """Label/value block; one line per row unless `wrap` asks for full values.
 
-    def __init__(self, **kwargs) -> None:
+    The main screen relies on the fixed height to plan its layout.
+    """
+
+    def __init__(self, *, wrap: bool = False, **kwargs) -> None:
         super().__init__("", **kwargs)
+        self._wrap = wrap
         self._rows: list[tuple[str, str, str | None]] = []
         self._sig: tuple | None = None
 
@@ -365,18 +370,19 @@ class KeyValuePanel(Static):
         signature = tuple((label, str(value), style) for label, value, style in rows)
         if signature == self._sig:
             return
+        resized = self._wrap or len(rows) != len(self._rows)
         self._sig = signature
         self._rows = rows
-        self.refresh()
+        self.refresh(layout=resized)
 
     def render(self) -> Table:
         table = Table.grid(padding=(0, 2), expand=True)
         table.add_column(no_wrap=True, style=DIM)
-        table.add_column(overflow="fold", ratio=1)
+        table.add_column(
+            no_wrap=not self._wrap, overflow="fold" if self._wrap else "ellipsis", ratio=1
+        )
         for label, value, style in self._rows:
-            table.add_row(label, Text(value, style=style) if style else Text(value))
-        if not self._rows:
-            table.add_row("", Text("-", style=FAINT))
+            table.add_row(label, Text(" ".join(value.split()), style=style or TEXT))
         return table
 
 
@@ -450,13 +456,13 @@ class AirPlayPresenceApp(App[None]):
     #header {{
         height: 1;
         padding: 0 1;
-        background: #171a21;
+        background: {BAR_BG};
     }}
     #app-title {{
         width: auto;
         text-style: bold;
         color: {ACCENT_SOFT};
-        padding-right: 1;
+        padding-right: 2;
     }}
     #header-pills {{
         width: 1fr;
@@ -466,7 +472,7 @@ class AirPlayPresenceApp(App[None]):
     Pill {{
         width: auto;
         height: 1;
-        margin-right: 1;
+        margin-right: 2;
     }}
     #banner {{
         display: none;
@@ -515,85 +521,94 @@ class AirPlayPresenceApp(App[None]):
         width: 1fr;
         height: 1fr;
         padding: 0 1;
+        scrollbar-size-vertical: 1;
+        scrollbar-color: {LINE};
+        scrollbar-background: {SURFACE};
     }}
     #hero {{
-        height: auto;
-        width: 100%;
+        width: 1fr;
         background: {CARD_BG};
         border: round {LINE};
-        padding: 1 2;
-        align-horizontal: center;
+        border-title-color: {FAINT};
+        border-title-style: bold;
+        border-subtitle-color: {FAINT};
+        padding: 0 2;
+        align-vertical: middle;
     }}
-    #hero-inner {{
-        width: 80;
-        height: auto;
+    #hero.playing {{
+        border-title-color: {OK};
     }}
-    #hero-badge {{
+    #hero.paused {{
+        border-title-color: {WARN};
+    }}
+    #hero-title, #hero-artist {{
         width: 100%;
         height: 1;
         text-align: center;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }}
     #hero-title {{
-        width: 100%;
-        height: auto;
-        text-align: center;
         text-style: bold;
         color: {TEXT};
     }}
     #hero-artist {{
-        width: 100%;
-        height: auto;
-        text-align: center;
         color: {DIM};
-        padding-bottom: 1;
+    }}
+    #hero-spectrum {{
+        margin: 1 0;
+        background: {CARD_BG};
+    }}
+    #hero-progress {{
+        width: 100%;
+        height: 1;
+    }}
+    #hero.roomy #hero-title {{
+        margin-top: 1;
+    }}
+    #hero.no-visualizer #hero-progress {{
+        margin-top: 1;
     }}
     #hero-bar {{
-        width: 100%;
+        width: 1fr;
         height: 1;
     }}
-    #hero-times {{
-        width: 100%;
-        height: 1;
-    }}
-    #hero-elapsed, #hero-remaining, #hero-total {{
+    #hero-elapsed, #hero-total {{
+        width: auto;
         height: 1;
         color: {DIM};
     }}
     #hero-elapsed {{
-        width: 1fr;
-        text-align: left;
-    }}
-    #hero-remaining {{
-        width: 1fr;
-        text-align: center;
-        color: {FAINT};
+        margin-right: 2;
     }}
     #hero-total {{
-        width: 1fr;
-        text-align: right;
-    }}
-    #hero-note {{
-        width: 100%;
-        height: auto;
-        text-align: center;
-        color: {FAINT};
-        padding-top: 1;
+        margin-left: 2;
     }}
     #cards {{
-        height: auto;
         width: 100%;
-        padding-top: 1;
     }}
     .card {{
         width: 1fr;
         height: auto;
         background: {CARD_BG};
         border: round {LINE};
+        border-title-color: {ACCENT_SOFT};
+        border-title-style: bold;
         padding: 0 1;
-        margin-right: 1;
     }}
-    .card.last {{
-        margin-right: 0;
+    #cards.row .card {{
+        height: 100%;
+    }}
+    #cards.stack, #cards.side {{
+        layout: vertical;
+        overflow-y: auto;
+        scrollbar-size-vertical: 1;
+    }}
+    #cards.stack .card, #cards.side .card {{
+        width: 100%;
+    }}
+    #main.side {{
+        layout: horizontal;
     }}
     .card-title {{
         width: 100%;
@@ -620,7 +635,7 @@ class AirPlayPresenceApp(App[None]):
     #logbar {{
         height: 1;
         padding: 0 1;
-        background: #171a21;
+        background: {BAR_BG};
     }}
     #log-title {{
         width: auto;
@@ -651,7 +666,7 @@ class AirPlayPresenceApp(App[None]):
         padding: 0 1;
     }}
     #log-search:focus {{
-        background: #171a21;
+        background: {BAR_BG};
         border: none;
     }}
     #logbar Button {{
@@ -683,19 +698,19 @@ class AirPlayPresenceApp(App[None]):
         height: 1;
         padding: 0 1;
         color: {FAINT};
-        background: #171a21;
+        background: {BAR_BG};
     }}
     #actions {{
         height: 1;
         padding: 0 1;
-        background: #171a21;
+        background: {BAR_BG};
     }}
     #actions Button {{
         height: 1;
         min-width: 0;
         border: none;
         margin-right: 1;
-        padding: 0 1;
+        padding: 0;  /* the button's own line-pad is the padding */
         background: #222838;
         color: {TEXT};
     }}
@@ -708,7 +723,7 @@ class AirPlayPresenceApp(App[None]):
         color: #ffffff;
         text-style: bold;
     }}
-    #actions #btn-log.unread {{
+    #actions #btn-approve, #actions #btn-log.unread {{
         background: {WARN};
         color: #10131a;
         text-style: bold;
@@ -716,25 +731,6 @@ class AirPlayPresenceApp(App[None]):
     #actions #btn-quit:hover {{
         background: {ERR};
     }}
-    #action-hint {{
-        width: 1fr;
-        height: 1;
-        text-align: right;
-        color: {FAINT};
-        padding-right: 1;
-    }}
-    Screen.compact #cards {{
-        layout: vertical;
-    }}
-    Screen.compact .card {{
-        width: 100%;
-        margin-right: 0;
-        margin-bottom: 1;
-    }}
-    Screen.compact #action-hint {{
-        display: none;
-    }}
-
     /* ---- art cache modal ---- */
     CoverArtCacheScreen {{
         align: center middle;
@@ -778,13 +774,40 @@ class AirPlayPresenceApp(App[None]):
         min-width: 0;
         border: none;
         margin-right: 1;
-        padding: 0 2;
+        padding: 0 1;
         background: #222838;
         color: {TEXT};
     }}
     #cache-actions Button:hover {{
         background: {ACCENT};
         color: #ffffff;
+    }}
+
+    /* dialog buttons stay reachable while the form scrolls behind them */
+    #cache-actions, #idle-actions, #buttons-actions, #presence-actions {{
+        dock: bottom;
+        background: {CARD_BG};
+    }}
+
+    /* ---- keyboard help modal ---- */
+    HelpScreen {{
+        align: center middle;
+    }}
+    #help-dialog {{
+        width: 64;
+        max-width: 94%;
+        height: auto;
+        max-height: 94%;
+        background: {CARD_BG};
+        border: round {ACCENT};
+        border-title-color: {ACCENT_SOFT};
+        border-title-style: bold;
+        border-subtitle-color: {FAINT};
+        padding: 1 2;
+        scrollbar-size-vertical: 1;
+    }}
+    #help-keys {{
+        height: auto;
     }}
 
     /* ---- custom presence modal ---- */
@@ -835,7 +858,7 @@ class AirPlayPresenceApp(App[None]):
         min-width: 0;
         border: none;
         margin-right: 1;
-        padding: 0 2;
+        padding: 0 1;
         background: #222838;
         color: {TEXT};
     }}
@@ -892,7 +915,7 @@ class AirPlayPresenceApp(App[None]):
         min-width: 0;
         border: none;
         margin-right: 1;
-        padding: 0 2;
+        padding: 0 1;
         background: #222838;
         color: {TEXT};
     }}
@@ -1002,7 +1025,7 @@ class AirPlayPresenceApp(App[None]):
         min-width: 0;
         border: none;
         margin-right: 1;
-        padding: 0 2;
+        padding: 0 1;
         background: #222838;
         color: {TEXT};
     }}
@@ -1023,6 +1046,9 @@ class AirPlayPresenceApp(App[None]):
         Binding("w", "web_ui", "Web UI", show=False),
         Binding("x", "stop_webui", "Stop web UI", show=False),
         Binding("a", "approve_discord", "Start Discord", show=False),
+        Binding("v", "toggle_visualizer", "Visualizer", show=False),
+        Binding("s", "toggle_details", "Details", show=False),
+        Binding("question_mark", "help", "Help", show=False),
         Binding("f", "toggle_full", "Fullscreen logs", show=False),
         Binding("y", "copy_selection", "Copy selection", show=False),
         Binding("Y", "copy_visible", "Copy visible log", show=False),
@@ -1052,6 +1078,9 @@ class AirPlayPresenceApp(App[None]):
         self._seen_trouble = 0
         self._tunnel_was_ready = False
         self._compact: bool | None = None
+        self.show_visualizer = True
+        self.show_details: bool | None = None  # None: whatever fits
+        self._plan: LayoutPlan | None = None
         self._buttons_sig: tuple | None = None
         self._banner_sig: tuple | None = None
         self._statics: dict[str, str] = {}
@@ -1078,22 +1107,17 @@ class AirPlayPresenceApp(App[None]):
             with Horizontal(id="body"):
                 with VerticalScroll(id="main"):
                     with Vertical(id="hero"):
-                        with Vertical(id="hero-inner"):
-                            yield Static("", id="hero-badge")
-                            yield Label("", id="hero-title")
-                            yield Label("", id="hero-artist")
+                        yield Static("", id="hero-title", markup=False)
+                        yield Static("", id="hero-artist", markup=False)
+                        yield SpectrumView(self.ctx.spectrum, id="hero-spectrum")
+                        with Horizontal(id="hero-progress"):
+                            yield Static("", id="hero-elapsed")
                             yield ProgressBlock(id="hero-bar")
-                            with Horizontal(id="hero-times"):
-                                yield Static("-:--", id="hero-elapsed")
-                                yield Static("", id="hero-remaining")
-                                yield Static("-:--", id="hero-total")
-                            yield Static("", id="hero-note")
+                            yield Static("", id="hero-total")
                     with Horizontal(id="cards"):
                         with Vertical(classes=card_classes(), id="card-discord"):
-                            yield Label("Discord presence", classes="card-title")
                             yield KeyValuePanel(id="rows-discord")
-                        with Vertical(classes="card last", id="card-session"):
-                            yield Label("Session & services", classes="card-title")
+                        with Vertical(classes=card_classes(), id="card-session"):
                             yield KeyValuePanel(id="rows-session")
                 with Vertical(id="logpane"):
                     with Horizontal(id="logbar"):
@@ -1116,20 +1140,17 @@ class AirPlayPresenceApp(App[None]):
                     )
                     yield Static("", id="log-hint")
             with Horizontal(id="actions"):
-                yield Button("L  Logs", id="btn-log")
-                yield Button("P  Presence", id="btn-presence")
-                yield Button("C  Art cache", id="btn-art")
-                yield Button("I  Idle", id="btn-idle")
-                yield Button("B  Buttons", id="btn-buttons")
-                yield Button("W  Launch web UI", id="btn-web")
-                yield Button("X  Stop web UI", id="btn-web-stop")
-                yield Button("A  Start Discord", id="btn-approve", variant="warning")
-                yield Button("D  Detach", id="btn-detach")
-                yield Button("Q  Quit", id="btn-quit")
-                yield Static("", id="action-hint")
+                for button_id in (
+                    "btn-approve", "btn-log", "btn-presence", "btn-idle", "btn-buttons",
+                    "btn-art", "btn-web", "btn-web-stop", "btn-visualizer", "btn-details",
+                    "btn-help", "btn-detach", "btn-quit",
+                ):
+                    yield Button("", id=button_id)
 
     # ----------------------------------------------------------------- mount
     def on_mount(self) -> None:
+        self.query_one("#card-discord").border_title = "Discord presence"
+        self.query_one("#card-session").border_title = "Session & services"
         self._apply_layout()
         self._rebuild_log()
         self._sync_log_buttons()
@@ -1226,10 +1247,10 @@ class AirPlayPresenceApp(App[None]):
         proc = uxplay[0] if uxplay else None
         ux = self.query_one("#pill-uxplay", Pill)
         if proc is None:
-            ux.set("off (--no-uxplay)", "dim")
+            ux.set("off", "dim")
         elif proc.poll() is None:
             if getattr(proc, "is_embedded", False):
-                ux.set(f"embedded ({proc.pid})", "ok")
+                ux.set("embedded", "ok")
             else:
                 ux.set(f"pid {proc.pid}", "ok")
         else:
@@ -1239,7 +1260,7 @@ class AirPlayPresenceApp(App[None]):
         status = tunnel["status"]
         tone = "dim"
         if not tunnel["enabled"]:
-            label, tone = "off (--no-tunnel)", "dim"
+            label, tone = "off", "dim"
         elif status == "ready":
             label, tone = "ready", "ok"
         elif status in TUNNEL_ERROR_STATES:
@@ -1283,6 +1304,30 @@ class AirPlayPresenceApp(App[None]):
             self.query_one("#pill-web", Pill).set(str(webui.port), "ok")
         else:
             self.query_one("#pill-web", Pill).set("idle", "dim")
+        self._fit_header()
+
+    def _fit_header(self) -> None:
+        """Say as much as the width allows; problems keep their text the longest."""
+        pills = list(self.query_one("#header-pills").query(Pill))
+        title = "◆ AirPlayPresence"
+        room = (self.size.width or 80) - 2
+        loud = ("warn", "error", "accent")
+        everything = [(pill, True) for pill in pills]
+        terse = [(pill, pill.tone in loud) for pill in pills]
+        in_use = [(pill, detail) for pill, detail in terse if pill.tone != "dim"]
+        names = [(pill, False) for pill, _detail in in_use]
+        choices = [
+            (title, everything), (title, terse), (title, in_use), ("◆", in_use), ("◆", names),
+        ]
+        for heading, shown in choices:
+            if len(heading) + 2 + sum(p.width(detail) + 2 for p, detail in shown) <= room:
+                break
+        self._set("#app-title", heading)
+        details = dict(shown)
+        for pill in pills:
+            pill.display = pill in details
+            if pill in details:
+                pill.show(details[pill])
 
     # ---------------------------------------------------------------- banner
     def _refresh_banner(self) -> None:
@@ -1353,54 +1398,49 @@ class AirPlayPresenceApp(App[None]):
     # ------------------------------------------------------------------ hero
     def _refresh_hero(self) -> None:
         snap = self.ctx.state.snapshot()
-        playing = bool(snap.get("playing"))
-        paused = bool(snap.get("paused"))
         has_track = bool(snap.get("title"))
-        if paused:
-            self._set_rich("#hero-badge", "❙❙  PAUSED", f"bold {WARN}")
-        elif playing and has_track:
-            self._set_rich("#hero-badge", "●  NOW PLAYING", f"bold {OK}")
-        else:
-            self._set_rich("#hero-badge", "○  IDLE", f"bold {FAINT}")
+        paused = bool(snap.get("paused"))
+        playing = bool(snap.get("playing")) and has_track and not paused
+        hero = self.query_one("#hero")
+        hero.border_title = (
+            "❙❙ PAUSED" if paused else "● NOW PLAYING" if playing else "○ IDLE"
+        )
+        hero.set_class(playing, "playing")
+        hero.set_class(paused, "paused")
 
-        title = snap.get("title") or "Nothing playing"
-        self._set_rich("#hero-title", title, f"bold {TEXT}")
-        artist = snap.get("artist") or ""
-        album = snap.get("album") or ""
-        subtitle = " · ".join(part for part in (artist, album) if part)
-        if not subtitle:
-            subtitle = (
-                "Waiting for an AirPlay stream — pick this server on your device."
-                if not has_track
-                else ""
-            )
+        self._set_rich("#hero-title", snap.get("title") or "Nothing playing", f"bold {TEXT}")
+        subtitle = " · ".join(
+            part for part in (snap.get("artist"), snap.get("album")) if part
+        )
+        if not has_track:
+            subtitle = "Pick this receiver from the AirPlay menu on your device"
         self._set_rich("#hero-artist", subtitle, DIM)
+
+        # with nothing to show, the player is just a centered message
+        spectrum = self.query_one("#hero-spectrum", SpectrumView)
+        spectrum.display = has_track and self._plan is not None and self._plan.visualizer
+        spectrum.set_active(playing and spectrum.display)
+        hero.set_class(not spectrum.display, "no-visualizer")
+        self.query_one("#hero-progress").display = has_track
 
         position = snap.get("position")
         duration = snap.get("duration")
-        bar = self.query_one("#hero-bar", ProgressBlock)
-        bar.set_progress(position, duration, paused=paused, idle=not duration or not has_track)
-        self._set("#hero-elapsed", fmt_time(position) if duration else "-:--")
-        if duration and position is not None:
-            remaining = max(0.0, duration - position)
-            self._set("#hero-remaining", f"-{fmt_time(remaining)}")
-            self._set("#hero-total", fmt_time(duration))
-        else:
-            self._set("#hero-remaining", "")
-            self._set("#hero-total", "-:--" if not duration else fmt_time(duration))
+        self.query_one("#hero-bar", ProgressBlock).set_progress(position, duration, paused)
+        self._set("#hero-elapsed", fmt_time(position if duration else None))
+        total = fmt_time(duration)
+        if duration and position is not None and hero.size.width >= 50:
+            total = f"-{fmt_time(duration - position)} / {total}"
+        self._set("#hero-total", total)
 
         notes: list[str] = []
         if has_track and self.gated:
             if str(snap.get("mode") or "").startswith("fallback:") and self.idle_enabled:
-                notes.append("music staged — custom presence is live until the tunnel is ready")
+                notes.append("staged, custom presence is live")
             else:
-                notes.append("staged — Discord presence starts once the tunnel is ready")
-        line = snap.get("status_line")
-        if line:
-            notes.append(f"member list: {line}")
+                notes.append("staged until the tunnel is ready")
         if self.ctx.dry_run:
-            notes.append("dry-run — payloads are logged, not sent")
-        self._set("#hero-note", "   ·   ".join(notes))
+            notes.append("dry-run, nothing is sent")
+        hero.border_subtitle = " · ".join(notes)
 
     # ----------------------------------------------------------------- cards
     def _refresh_cards(self) -> None:
@@ -1428,35 +1468,31 @@ class AirPlayPresenceApp(App[None]):
 
         timer = "none"
         if payload.get("start"):
-            timer = f"start {payload['start']}"
+            now = time.time()
             end = payload.get("end")
             if end:
-                timer += f" → end {end}"
-                remaining = end - int(time.time())
-                if remaining > 0:
-                    timer += f" ({remaining}s left)"
-                else:
-                    timer += " (ended)"
+                timer = f"{fmt_time(end - now)} left" if end > now else "ended"
+            else:
+                timer = f"{fmt_time(now - payload['start'])} elapsed"
 
         cover = payload.get("large_image") or ""
         if cover:
-            cover_text = _short_url(cover, 58)
+            cover_text = cover
         elif fallback:
             cover_text = "none (set an image with I)"
         else:
-            cover_text = "none (search sources may fill it in)"
+            cover_text = "none"
 
         rows_discord: list[tuple[str, str, str | None]] = [
-            ("state", pstate_text, pstate_style),
-            ("line 1 · name", str(payload.get("name") or "-"), None),
-            ("line 2 · details", str(payload.get("details") or "-"), None),
-            ("line 3 · state", str(payload.get("state") or "-"), None),
-            ("line 4 · image text", str(payload.get("large_text") or "-"), None),
+            ("status", pstate_text, pstate_style),
+            ("1 name", str(payload.get("name") or "-"), None),
+            ("2 details", str(payload.get("details") or "-"), None),
+            ("3 state", str(payload.get("state") or "-"), None),
+            ("4 image text", str(payload.get("large_text") or "-"), None),
             ("cover", cover_text, None),
             ("buttons", self._buttons_summary(payload), None),
             ("timer", timer, None),
             ("last send", fmt_ago(bridge.last_send_age), None),
-            ("member list", str(snap.get("status_line") or "-"), None),
         ]
         self.query_one("#rows-discord", KeyValuePanel).set_rows(rows_discord)
 
@@ -1478,7 +1514,7 @@ class AirPlayPresenceApp(App[None]):
         elif tunnel["url"]:
             # the full URL (copyable) lives in the art-cache submenu
             host = str(tunnel["url"]).split("://", 1)[-1]
-            tun_text, tun_style = f"{tunnel['status']} · {_short_url(host, 38)}", OK
+            tun_text, tun_style = f"{tunnel['status']} · {host}", OK
         else:
             tun_text = tunnel["status"]
             tun_style = ERR if tunnel["status"] in TUNNEL_ERROR_STATES else WARN
@@ -1538,6 +1574,8 @@ class AirPlayPresenceApp(App[None]):
             ("idle presence", idle_text, idle_style),
             ("custom buttons", buttons_text, buttons_style),
             ("cover file", self._cover_summary(), None),
+        ]
+        paths: list[tuple[str, str, str | None]] = [
             ("cover path", str(self.ctx.cover_path), f"dim {FAINT}"),
             ("config", str(self.ctx.config_path), f"dim {FAINT}"),
             (
@@ -1546,6 +1584,8 @@ class AirPlayPresenceApp(App[None]):
                 f"dim {FAINT}",
             ),
         ]
+        if self._plan is not None and self._plan.paths:
+            rows_session += paths
         self.query_one("#rows-session", KeyValuePanel).set_rows(rows_session)
 
     def _presence_mapping(self) -> dict:
@@ -1568,7 +1608,8 @@ class AirPlayPresenceApp(App[None]):
                 return f"rotating {interval}s ({' → '.join(order)}) · P edits", OK
             return f"rotation on (no lines checked) · P edits", WARN
         display = mapping.get("status_display") or "state"
-        return f"member list: {display} — press P to edit", DIM
+        live = self.ctx.state.snapshot().get("status_line") or display
+        return f"member list: {live} — press P to edit", DIM
 
     def _buttons_summary(self, payload: dict) -> str:
         buttons = payload.get("buttons") or []
@@ -1612,49 +1653,51 @@ class AirPlayPresenceApp(App[None]):
     # --------------------------------------------------------------- actions
     def _refresh_actions(self) -> None:
         webui = self.ctx.webui
-        web_label = "W  Launch web UI"
-        if webui is not None and getattr(webui, "enabled", True) and webui.running:
-            web_label = "W  Open web UI"
-        if webui is None or not getattr(webui, "enabled", True):
-            web_label = "W  Web UI off"
+        web_enabled = webui is not None and bool(getattr(webui, "enabled", True))
+        web_running = web_enabled and bool(webui.running)
+        logs_open = self.log_mode != "closed"
+        unread = 0 if logs_open else max(0, self.ctx.ring.trouble_total() - self._seen_trouble)
+        logs = "Hide logs" if logs_open else f"Logs ({unread})" if unread else "Logs"
 
-        trouble = self.ctx.ring.trouble_total()
-        unread = max(0, trouble - self._seen_trouble)
-        log_label = "L  Hide logs" if self.log_mode != "closed" else "L  Logs"
-        if unread and self.log_mode == "closed":
-            log_label = f"L  Logs ({unread})"
+        actions = [
+            Action("btn-log", "L", logs, logs, 10),
+            Action("btn-presence", "P", "Presence", "Presence", 9),
+            Action("btn-idle", "I", "Idle presence", "Idle", 6),
+            Action("btn-buttons", "B", "Buttons", "Buttons", 4),
+            Action("btn-art", "C", "Art cache", "Art", 5),
+        ]
+        if self.gated:
+            actions.insert(0, Action("btn-approve", "A", "Start Discord", "Start", 13))
+        if web_enabled:
+            label = "Open web UI" if web_running else "Launch web UI"
+            actions.append(Action("btn-web", "W", label, "Web", 7))
+        if web_running:
+            actions.append(Action("btn-web-stop", "X", "Stop web UI", "Stop web", 3))
+        if self.ctx.spectrum is not None:
+            actions.append(Action("btn-visualizer", "V", "Visualizer", "Bars", 1))
+        # with the cards hidden, this is the only hint that they exist
+        hidden = self._plan is None or self._plan.arrangement == "hidden"
+        actions.append(Action("btn-details", "S", "Details", "Details", 8 if hidden else 2))
+        actions.append(Action("btn-help", "?", "Keys", "Keys", 12))
+        if self.ctx.detachable:
+            actions.append(Action("btn-detach", "D", "Detach", "Detach", 8))
+        actions.append(Action("btn-quit", "Q", "Quit", "Quit", 11))
 
-        approve_label = "A  Start Discord"
-        approve_visible = self.gated
-        detach_visible = bool(self.ctx.detachable)
-        web_running = bool(webui is not None and getattr(webui, "enabled", True) and webui.running)
-        if detach_visible:
-            hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · D detach · Q quit"
-        else:
-            hint = "L logs · P presence · C art cache · I idle · B buttons · W web UI · Q quit"
-        if self.log_mode != "closed":
-            hint = "↑↓ scroll · drag select + y copy · Y copy all · G follow · F full · L close"
-
-        signature = (
-            log_label, web_label, approve_label, approve_visible,
-            unread > 0, hint, web_running, detach_visible,
-        )
+        shown = fit_actions(actions, (self.size.width or 80) - 1)
+        signature = (tuple(shown.items()), unread > 0)
         if signature == self._buttons_sig:
             return
         self._buttons_sig = signature
-
-        log_btn = self.query_one("#btn-log", Button)
-        log_btn.label = log_label
-        log_btn.set_class(bool(unread) and self.log_mode == "closed", "unread")
-        web_btn = self.query_one("#btn-web", Button)
-        web_btn.label = web_label
-        web_btn.disabled = not (webui is not None and getattr(webui, "enabled", True))
-        self.query_one("#btn-web-stop", Button).display = web_running
-        approve = self.query_one("#btn-approve", Button)
-        approve.label = approve_label
-        approve.display = approve_visible
-        self.query_one("#btn-detach", Button).display = detach_visible
-        self._set("#action-hint", hint)
+        keys = {action.id: action.key for action in actions}
+        for button in self.query_one("#actions").query(Button):
+            text = shown.get(button.id or "")
+            button.display = text is not None
+            if text is not None:
+                # no color on filled buttons: they bring their own contrast
+                filled = button.id == "btn-approve" or (button.id == "btn-log" and unread > 0)
+                key_style = "bold" if filled else f"bold {ACCENT_SOFT}"
+                button.label = Content.assemble((keys[button.id], key_style), f" {text}")
+        self.query_one("#btn-log", Button).set_class(unread > 0, "unread")
 
     def _set_log_mode(self, mode: str) -> None:
         self.log_mode = mode
@@ -1695,33 +1738,60 @@ class AirPlayPresenceApp(App[None]):
             self.query_one("#log-view", RichLog).display = effective != "closed"
 
             screen_width = self.size.width or 80
-            # the main pane is what has to fit the hero and the two cards
-            if effective == "split":
-                main_width = max(1, screen_width // 2)
-            elif effective == "full":
-                main_width = screen_width
-            else:
-                main_width = main.size.width or screen_width
+            # the main pane is what has to fit the player and the two cards
+            main_width = max(1, screen_width // 2) if effective == "split" else screen_width
             compact = main_width < TUI_COMPACT_WIDTH
             if compact != self._compact:
                 self._compact = compact
-                self._base_screen().set_class(compact, "compact")
-                self.query_one("#pill-mpris").display = not compact
-                self.query_one("#pill-web").display = not compact
+                base.set_class(compact, "compact")
                 # keep the log toolbar usable on narrow terminals
                 self.query_one("#log-wrap", Button).display = not compact
                 self.query_one("#log-clear", Button).display = not compact
                 self.query_one("#log-title").display = not compact
                 self._sync_level_button()
 
-            # a definite width lets the hero column center itself reliably
-            self.query_one("#hero-inner").styles.width = min(86, max(24, main_width - 8))
+            height = self.query_one("#body").size.height or max(1, self.size.height - 2)
+            self._apply_plan(
+                plan_layout(
+                    main_width,
+                    height,
+                    details=self.show_details,
+                    visualizer=self.show_visualizer and self.ctx.spectrum is not None,
+                )
+            )
         except Exception:
             # called before the first compose/layout pass is complete
             return
 
+    def _apply_plan(self, plan: LayoutPlan) -> None:
+        if plan == self._plan:
+            return
+        hero = self.query_one("#hero")
+        hero.styles.height = plan.hero_height
+        hero.set_class(plan.hero_height >= 16, "roomy")
+        cards = self.query_one("#cards")
+        cards.display = plan.arrangement != "hidden"
+        for name in ("row", "stack", "side"):
+            cards.set_class(plan.arrangement == name, name)
+        side = plan.arrangement == "side"
+        self.query_one("#main").set_class(side, "side")
+        cards.styles.width = plan.cards_width if side else "100%"
+        cards.styles.height = plan.cards_height
+        self._plan = plan
+
     def on_resize(self, event) -> None:  # noqa: ANN001 - textual event
-        self._apply_layout()
+        # fit everything now: waiting for the tick leaves clipped frames behind
+        self.call_after_refresh(self._refresh_view)
+
+    def _refresh_view(self) -> None:
+        try:
+            self._apply_layout()
+            self._refresh_header()
+            self._refresh_hero()
+            self._refresh_cards()
+            self._refresh_actions()
+        except Exception:
+            log.exception("terminal UI layout failed")
 
     # --------------------------------------------------------------- log pane
     def _line_matches(self, line) -> bool:
@@ -1900,6 +1970,21 @@ class AirPlayPresenceApp(App[None]):
             self._set_log_mode("full")
         else:
             self._set_log_mode("split")
+
+    def action_toggle_visualizer(self) -> None:
+        if self.ctx.spectrum is None:
+            self.notify("the visualizer needs the embedded receiver", severity="warning")
+            return
+        self.show_visualizer = not self.show_visualizer
+        self._refresh_view()
+
+    def action_toggle_details(self) -> None:
+        visible = self._plan is not None and self._plan.arrangement != "hidden"
+        self.show_details = not visible
+        self._refresh_view()
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen(self.ctx))
 
     def action_art_cache(self) -> None:
         try:
@@ -2094,6 +2179,12 @@ class AirPlayPresenceApp(App[None]):
             self.action_stop_webui()
         elif button_id == "btn-approve" or button_id == "banner-start":
             self.action_approve_discord()
+        elif button_id == "btn-visualizer":
+            self.action_toggle_visualizer()
+        elif button_id == "btn-details":
+            self.action_toggle_details()
+        elif button_id == "btn-help":
+            self.action_help()
         elif button_id == "btn-detach":
             self.action_detach_ui()
         elif button_id == "btn-quit":
@@ -2151,6 +2242,71 @@ class AirPlayPresenceApp(App[None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "log-search":
             self.set_focus(None)
+
+
+class HelpScreen(ModalScreen[None]):
+    """Every hotkey in one place; the footer only lists what fits."""
+
+    BINDINGS = [Binding("escape,question_mark,q", "dismiss_screen", "Close", show=False)]
+
+    SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+        ("View", (
+            ("V", "show or hide the audio visualizer"),
+            ("S", "show or hide the detail cards"),
+            ("L", "open or close the log pane"),
+            ("F", "log pane: split or fullscreen"),
+        )),
+        ("Discord", (
+            ("P", "presence lines and member list"),
+            ("I", "custom presence while idle or paused"),
+            ("B", "custom buttons"),
+            ("A", "start without waiting for the tunnel"),
+        )),
+        ("Tools", (
+            ("C", "cover-art cache and tunnel"),
+            ("W", "start or open the web UI"),
+            ("X", "stop the web UI"),
+        )),
+        ("Logs", (
+            ("/", "search"),
+            ("g / G", "jump to the top / follow the end"),
+            ("y / Y", "copy the selection / everything shown"),
+            ("Esc", "leave or clear the search"),
+        )),
+    )
+
+    def __init__(self, ctx: UiContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help-dialog"):
+            yield Static(self._table(), id="help-keys")
+
+    def on_mount(self) -> None:
+        dialog = self.query_one("#help-dialog")
+        dialog.border_title = "Keys"
+        dialog.border_subtitle = "Esc closes"
+
+    def _table(self) -> Table:
+        if self.ctx.detachable:
+            session = (("D", "detach, keep playing in the background"),
+                       ("Q", "quit and stop the receiver"))
+        else:
+            session = (("Q", "quit"),)
+        table = Table.grid(padding=(0, 2))
+        table.add_column(no_wrap=True)
+        table.add_column()
+        for index, (title, keys) in enumerate((*self.SECTIONS, ("Session", session))):
+            if index:
+                table.add_row("", "")
+            table.add_row("", Text(title, style=f"bold {ACCENT_SOFT}"))
+            for key, what in keys:
+                table.add_row(Text(key, style=f"bold {TEXT}"), Text(what, style=DIM))
+        return table
+
+    def action_dismiss_screen(self) -> None:
+        self.dismiss(None)
 
 
 class PresenceConfigScreen(ModalScreen[None]):
@@ -3189,15 +3345,15 @@ class CoverArtCacheScreen(ModalScreen[None]):
         self._rows: list[dict] = []
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="cache-dialog"):
+        with VerticalScroll(id="cache-dialog"):
             yield Label("Cover-art cache", id="cache-title")
             yield Static("", id="cache-sub")
             with Vertical(classes="card"):
                 yield Label("Local cover file", classes="card-title")
-                yield KeyValuePanel(id="cache-file")
+                yield KeyValuePanel(id="cache-file", wrap=True)
             with Vertical(classes="card"):
                 yield Label("Tunnel & search sources", classes="card-title")
-                yield KeyValuePanel(id="cache-tunnel")
+                yield KeyValuePanel(id="cache-tunnel", wrap=True)
             with Vertical(classes="card", id="cache-table-card"):
                 yield Label("Cached tracks (newest first)", classes="card-title")
                 yield DataTable(id="cache-table", cursor_type="row", zebra_stripes=True)

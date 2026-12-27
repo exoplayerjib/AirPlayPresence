@@ -153,3 +153,16 @@ def test_cli_audio_sync_and_delay_args():
     for bad in ("1500", "-1001", "nan", "inf"):
         with pytest.raises(SystemExit):
             parse_args(["--dry-run", "--audio-delay", bad])
+
+
+def test_component_clamps_spectrum_bands_and_file_replay_has_no_audio(tmp_path):
+    backend = FakeAirPlayBackend()
+    component = AirPlayComponent(backend, EventBus())
+    assert component.spectrum(8) is None  # not started
+    component.start()
+    assert component.spectrum(8) == ([0.0] * 8, [0.0] * 8)
+    assert len(component.spectrum(0)[0]) == 1
+    assert len(component.spectrum(10_000)[0]) == 256
+
+    assert FileReplayBackend(tmp_path / "meta", tmp_path / "art").spectrum(8) is None
+    assert NativeAirPlayBackend(name="Test").spectrum(8) is None

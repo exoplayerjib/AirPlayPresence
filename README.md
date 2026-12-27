@@ -17,7 +17,7 @@ No more "Listening to Spotify" envy. Stream Apple Music to Linux, and Discord fi
 - **MPRIS media player** — shows up in GNOME/KDE media controls and `playerctl` with title, artist, album, art, and position.
 - **Honest pause handling** — pausing or ending the stream clears the presence; resuming restores it automatically.
 - **Local web page on demand** — cover art, track info, progress bar and the presence-line settings at `http://127.0.0.1:8080`. Nothing is bound or opened until you ask for it (TUI button, `--web-ui`, or systemd with `--web-ui`).
-- **Terminal UI** — a responsive Textual dashboard with a centered now-playing hero and progress bar, live service pills, and a real log window you can scroll, filter, search and copy from. `--no-tui` restores the plain log.
+- **Terminal UI** — a responsive Textual dashboard with a cava-style audio visualizer, now-playing progress, live service pills, and a real log window you can scroll, filter, search and copy from. `--no-tui` restores the plain log.
 - **Tunnel-gated start** — Discord presence is not published until the cover-art tunnel is actually reachable, so the first presence always carries a working cover. Start without it any time with `A` in the TUI (or `--allow-no-tunnel`).
 
 ## Requirements
@@ -124,28 +124,33 @@ Useful without Discord too: `airplaypresence start -- --dry-run` runs everything
 
 ## Terminal UI
 
-In a terminal the app opens a Textual dashboard instead of the plain log. It reflows down to ~60 columns and uses the full width when there is more room.
+In a terminal the app opens a Textual dashboard instead of the plain log. It works from about 40×12 up to full-screen ultrawide: extra height goes to the visualizer, short wide terminals move the cards beside the player, and small ones show the player alone.
 
 ```
-◆ AirPlayPresence  uxplay · pid 4821   tunnel · ready   discord · connected   mpris · ready   web · idle
-╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
-│                                      ●  NOW PLAYING                                              │
-│                          Bohemian Rhapsody (Remastered 2011)                                     │
-│                              Queen · A Night at the Opera                                        │
-│                  ████████████████████▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░                      │
-│                  1:12                            -2:43                                     3:55   │
+◆ AirPlayPresence  ● uxplay embedded  ● tunnel ready  ● discord connected  ● mpris ready  ○ web idle
+╭─ ● NOW PLAYING ──────────────────────────────────────────────────────────────────────────────────╮
+│                               Bohemian Rhapsody (Remastered 2011)                                │
+│                                   Queen · A Night at the Opera                                   │
+│                                                                                                  │
+│                                        ▂▂ ██ ▅▅ ▇▇ ██ ▁▁                                         │
+│                         ▃▃ ▆▆ ▂▂    ▄▄ ██ ██ ██ ██ ██ ██ ▃▃    ▅▅ ▄▄                             │
+│                ▁▁ ▅▅ ▂▂ ██ ██ ██ ▆▆ ██ ██ ██ ██ ██ ██ ██ ██ ▇▇ ██ ██ ▃▃ ▄▄ ▁▁                    │
+│       ▂▂ ▄▄ ▃▃ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ▅▅ ▂▂ ▃▃           │
+│                                                                                                  │
+│  1:12  ━━━━━━━━━━━━━━━━━━━━━━━╸━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  -2:43 / 3:55  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-- **Header pills** — uxplay, tunnel, Discord, MPRIS and web-UI state at a glance.
+- **Visualizer (V)** — a cava-style stereo spectrum of the AirPlay audio itself: bass in the middle, left and right channels to either side. It is timed to what you hear (not to what is buffered), ignores the phone's volume, adjusts its own sensitivity, and needs neither `cava` nor an audio loopback. It stops using CPU when playback pauses, and `V` turns it off.
+- **Header pills** — uxplay, tunnel, Discord, MPRIS and web-UI state at a glance; on narrow terminals the healthy ones shrink to a dot first.
 - **Banner** — only when something needs you: the tunnel is still starting, `cloudflared` is missing, the tunnel was lost mid-session, or Discord presence is on hold. The hold state has a **Start Discord** button (hotkey `A`).
-- **Hero** — track, artist/album and the big centered progress bar with elapsed / remaining / total.
-- **Cards** — the exact Discord payload (all four presence lines, cover URL, timers, last send, current member-list line) and session internals (uxplay pid, tunnel URL, MPRIS, web UI, cover file, paths).
+- **Detail cards (S)** — the exact Discord payload (all four presence lines, cover URL, timer, last send) and session internals (uxplay pid, tunnel URL, MPRIS, web UI, member-list line, cover file, paths). They hide by themselves when there is no room; `S` shows or hides them.
 - **Logs (L)** — a real log pane: `↑/↓/PgUp/PgDn` and the mouse wheel scroll, `g`/`G` jump to top/follow the tail, clicking or dragging selects text, `Y` copies the visible log, `y` copies the selection, and the level button cycles `All → Info+ → Warn+ → Errors`. `/` filters by text, `F` toggles split/fullscreen, `Clear` empties the view (the `--log` file is untouched). An unread count appears on the Logs button while trouble lines pile up.
 - **Art cache (C)** — a hidden submenu with the local cover file diagnostics, the tunnel state/URL (copyable) and every cached track, its source, age, TTL and whether the entry is still valid.
 - **Custom presence (I)** — edit the idle/paused/pre-tunnel activity: enable it, pick the activity type, fill the four lines, set an image (URL, Discord asset key, or local file), choose the member-list line and the optional elapsed timer. `Ctrl+S` saves, `Reload` re-reads the file from disk, and the same settings are in the web UI.
 - **Custom buttons (B)** — enable up to two Discord buttons, choose whether they show on the music presence and/or the custom idle presence, and give each a label (1–32 characters) and an `http(s)` link. The form previews the resolved label/link against the current track; `Ctrl+S` saves.
 - **Web UI (W / X)** — starts the local page and opens it in your browser; `X` stops the server again.
+- **Keys (?)** — every hotkey on one screen; the footer lists only what fits.
 - **D** detaches the TUI and leaves the daemon running in the background (`airplaypresence attach` brings it back). **Q** quits and stops the daemon cleanly. Everything in the footer and toolbars is mouse-clickable.
 
 Use `--no-tui` for the classic streaming log (piping output, systemd journaling fell back automatically when stdout is not a terminal).

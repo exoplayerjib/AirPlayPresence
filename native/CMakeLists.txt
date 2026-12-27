@@ -2,7 +2,7 @@ find_package(PkgConfig REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
 pkg_check_modules(GLIB2 REQUIRED glib-2.0)
-pkg_check_modules(GST_AUDIO REQUIRED gstreamer-1.0>=1.4 gstreamer-app-1.0>=1.4)
+pkg_check_modules(GST_AUDIO REQUIRED gstreamer-1.0>=1.4 gstreamer-app-1.0>=1.4 gstreamer-audio-1.0>=1.4)
 
 if("${GLIB2_VERSION}" VERSION_LESS "2.68")
     add_definitions(-DNEED_G_STRING_REPLACE)
@@ -26,8 +26,15 @@ target_link_libraries(uxplay_audio_renderer PUBLIC
     ${GST_AUDIO_LINK_LIBRARIES}
 )
 
+# Route the renderer's pipeline construction through native/audio_tap.cpp, which
+# attaches the visualizer's PCM probe without modifying the submodule.
+target_compile_definitions(uxplay_audio_renderer PRIVATE
+    gst_parse_launch=airplay_tap_parse_launch
+)
+
 pybind11_add_module(_airplay MODULE
     airplay_module.cpp
+    audio_tap.cpp
 )
 target_include_directories(_airplay PRIVATE
     "${UXPLAY_ROOT}/lib"

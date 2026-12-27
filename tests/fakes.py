@@ -147,6 +147,9 @@ class FakeAirPlayBackend:
     def port(self) -> int | None:
         return self._port
 
+    def spectrum(self, bands: int) -> tuple[list[float], list[float]] | None:
+        return ([0.0] * bands, [0.0] * bands) if self._running else None
+
     def start(self, callbacks: Any) -> None:
         self.callbacks = callbacks
         self._running = True

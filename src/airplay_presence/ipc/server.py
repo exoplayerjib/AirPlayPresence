@@ -196,6 +196,12 @@ class ControlServer:
             return {"ok": True}
         if method == "snapshot":
             return self._build_snapshot(int(params.get("log_since", 0)))
+        if method == "spectrum":
+            levels = self._container.airplay.spectrum(int(params.get("bands", 32)))
+            if levels is None:
+                return {"levels": None}
+            # five decimals are far below one bar step and halve the frame size
+            return {"levels": [[round(v, 5) for v in channel] for channel in levels]}
         if method == "cache_entries":
             return {"entries": self._container.artwork.cache_entries()}
         if method == "ring_clear":
