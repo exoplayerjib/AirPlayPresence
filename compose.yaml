@@ -41,11 +41,10 @@ services:
     environment:
       DISCORD_CLIENT_ID: "${DISCORD_CLIENT_ID:?Set DISCORD_CLIENT_ID before running compose}"
       XDG_RUNTIME_DIR: "${XDG_RUNTIME_DIR:-/run/user/1000}"
-      PIPEWIRE_RUNTIME_DIR: "${XDG_RUNTIME_DIR:-/run/user/1000}"
       PULSE_SERVER: "${PULSE_SERVER:-unix:${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native}"
       DBUS_SESSION_BUS_ADDRESS: "${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/1000}/bus}"
     volumes:
-      # Audio (PipeWire/Pulse), Discord IPC (native/Flatpak/Snap), and session D-Bus (MPRIS)
+      # Audio (PulseAudio or pipewire-pulse), Discord IPC (native/Flatpak/Snap), and session D-Bus (MPRIS)
       - "${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}"
       # Host Avahi mDNS registration (not needed if built with USE_DNS_SD=OFF)
       - /run/avahi-daemon/socket:/run/avahi-daemon/socket

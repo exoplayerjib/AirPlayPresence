@@ -48,7 +48,7 @@ ln -s "$PWD/airplaypresence" ~/.local/bin/airplaypresence
 
 - **Networking & mDNS**: uses `--network=host` and mounts `/run/avahi-daemon/socket` + `/run/dbus/system_bus_socket` when host Avahi is running; if Avahi isn't detected on the host, it automatically builds with UxPlay's built-in `mdnsd` (`--use-avahi` / `--use-mdnsd` to override).
 - **Host firewall**: on first run, checks whether `ufw` or `firewalld` is active and prompts (using `sudo` only if needed and approved) to open the AirPlay ports (`--skip-firewall` to bypass, `--check-firewall` to re-run).
-- **Audio, Discord IPC & MPRIS**: mounts `$XDG_RUNTIME_DIR` (PipeWire, PulseAudio, native/Flatpak/Snap Discord IPC, and session D-Bus; falls back to `/dev/snd` for ALSA).
+- **Audio, Discord IPC & MPRIS**: mounts `$XDG_RUNTIME_DIR` (PulseAudio or `pipewire-pulse`, native/Flatpak/Snap Discord IPC, and session D-Bus; falls back to `/dev/snd` for ALSA).
 - **Persistence**: mounts `~/.config/airplay-presence` (`config.json` / `idle-presence.conf`) and `.run/` (DEBUG log).
 - **Web UI**: `--no-browser` is passed automatically inside the container; press `W` in the TUI (or pass `-- --web-ui`) and open `http://127.0.0.1:8080` in your host browser.
 
@@ -70,6 +70,8 @@ airplaypresence build                         # build/rebuild the container imag
 airplaypresence start --build -- --itunes-art # force rebuild and pass extra app flags
 airplaypresence start -- --dry-run            # test without Discord
 ```
+
+The image bundles its own FFmpeg decoders and GStreamer plugins, which security scanners do not list and a normal rebuild takes from the cache. Run `airplaypresence build --no-cache` now and then to pick up Debian's security fixes for them.
 
 For Compose-managed background runs, see [compose.yaml](compose.yaml), which also covers Podman:
 
@@ -259,7 +261,7 @@ airplaypresence logs -f
 ## Troubleshooting
 
 - **Server doesn't appear on the phone** — check the firewall section above; verify mDNS is running (`systemctl status avahi-daemon`).
-- **Connects but no sound** — outside the container (which ships what it needs), missing GStreamer audio plugins; install `gstreamer1.0-libav` and the plugin for your audio server (PipeWire/Pulse/ALSA).
+- **Connects but no sound** — on PipeWire, check that `pipewire-pulse` is running (`ls $XDG_RUNTIME_DIR/pulse/native`): the app reaches PipeWire through that PulseAudio socket, not directly. Outside the container, also install the GStreamer plugins: `gstreamer1.0-libav`, plus `gstreamer1.0-pulseaudio` (PipeWire/PulseAudio) or `gstreamer1.0-alsa`.
 - **Audio is ahead of Apple Music lyrics on the phone** — timestamp-based playback (`sync=true` in GStreamer, matching UxPlay's `-async`) is enabled by default so PC audio stays aligned with iOS lyrics. Use `--audio-delay MS` (`-1000` to `1000`; positive delays audio, negative advances it) to fine-tune for your DAC or Bluetooth speaker. If you prefer immediate pause/skip response instead of the ~2s AirPlay buffer delay, pass `--no-audio-sync`.
 - **No countdown timer in Discord** — progress data only exists for **audio-only (ALAC)** streaming, which is how Apple Music streams by default. Screen-mirroring (AAC) provides none — the presence still shows track info, just without times.
 - **Cover art missing** — by default the app starts `cloudflared` and serves the local `-ca` file through a random `https://….trycloudflare.com/art` URL. Discord connects only to Cloudflare, so your IP is not exposed; no image-host upload occurs. The tunnel exposes **only** `GET /art` on a separate localhost server (default port 8081), never the web UI or `/config`. Install `cloudflared` if the log says it is missing, or use `--no-tunnel` to rely solely on optional search sources. Placeholder/stale covers are rejected and retried at the next heartbeat; if the tunnel restarts, cached URLs are invalidated and art returns when the new tunnel is ready. `--itunes-art` and `--deezer-art` provide catalog-art fallbacks when no valid local cover exists. If Discord's first fetch fails, the URL is varied on every update so Discord re-fetches instead of pinning a broken placeholder.

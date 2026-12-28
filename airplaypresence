@@ -769,14 +769,12 @@ cmd_start() {
         -v "${PWD}/${PID_DIR}:/app/.run"
     )
 
-    # Host user runtime directory: PipeWire, PulseAudio, Discord IPC (native/Flatpak/Snap), session D-Bus
+    # Host user runtime directory: PulseAudio, Discord IPC (native/Flatpak/Snap), session D-Bus
+    # The image reaches PipeWire through its PulseAudio socket (pipewire-pulse) only, so
+    # a bare pipewire-0 socket does not count as working audio.
     local have_audio_socket=0
     if [[ -d $runtime_dir ]]; then
         run_args+=(-v "${runtime_dir}:${runtime_dir}" -e "XDG_RUNTIME_DIR=${runtime_dir}")
-        if [[ -S "${runtime_dir}/pipewire-0" ]]; then
-            run_args+=(-e "PIPEWIRE_RUNTIME_DIR=${runtime_dir}")
-            have_audio_socket=1
-        fi
         if [[ -n ${PULSE_SERVER:-} ]]; then
             run_args+=(-e "PULSE_SERVER=${PULSE_SERVER}")
             have_audio_socket=1
@@ -793,7 +791,7 @@ cmd_start() {
         fi
     fi
 
-    # Fallback: direct ALSA device if neither PipeWire nor PulseAudio socket is present
+    # Fallback: direct ALSA device if there is no PulseAudio socket
     if [[ $have_audio_socket -eq 0 && -d /dev/snd ]]; then
         run_args+=(--device /dev/snd)
         if [[ $RUNTIME != "podman" && -e /dev/snd/timer ]]; then

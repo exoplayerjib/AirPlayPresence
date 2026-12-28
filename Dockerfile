@@ -14,7 +14,10 @@
 # GStreamer plugins depend on GTK, Mesa/LLVM, every video codec, ... (~600 MB) for
 # plugins this app never loads, so the plugins are picked one by one instead of
 # being installed. A new element in a pipeline needs its plugin in the
-# "gst-plugins" stage; the check at the end of the file catches a missing one.
+# "gst-plugins" stage, and has to be added to the check at the end of the file.
+#
+# None of that code is in the image's package database, so scanners do not see it and
+# apt does not upgrade it: `airplaypresence build --no-cache` fetches the fixed versions.
 
 # ---------------------------------------------------------------------------
 # gst-libav (avdec_alac, avdec_aac) with an FFmpeg reduced to those two decoders,
@@ -38,7 +41,9 @@ RUN sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources 
 
 WORKDIR /build
 
-RUN apt-get source ffmpeg gst-libav1.0
+# With its own update: Debian deletes replaced source versions, so the package index
+# of an older cached layer would point at files that are gone.
+RUN apt-get update && apt-get source ffmpeg gst-libav1.0
 
 RUN cd /build/ffmpeg-*/ \
     && ./configure \
@@ -125,8 +130,9 @@ RUN mkdir -p /opt/bin \
         esac; \
         curl -fSL --retry 3 --retry-delay 2 \
             -o /opt/bin/cloudflared \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"; \
-        chmod 0755 /opt/bin/cloudflared; \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}" \
+        && chmod 0755 /opt/bin/cloudflared \
+        && /opt/bin/cloudflared --version; \
     fi
 
 WORKDIR /src
@@ -177,7 +183,9 @@ COPY --from=builder /opt/bin/ /usr/local/bin/
 ENV GST_PLUGIN_PATH="/opt/gstreamer/plugins"
 
 # Fail the build immediately if a shared library does not resolve, a plugin UxPlay
-# insists on is missing, or its pipelines lack an element.
+# insists on is missing, or an element of the pipeline below is. That pipeline is a
+# hand-made copy of the one in UxPlay's audio_renderer_init(): after a submodule
+# update, compare the two.
 RUN echo /opt/gstreamer/lib > /etc/ld.so.conf.d/airplay-gstreamer.conf && ldconfig \
     && ! ldd /opt/gstreamer/plugins/*.so | grep "not found" \
     && for decoder in avdec_alac avdec_aac; do \
