@@ -54,6 +54,7 @@ RUNTIME="${CONTAINER_RUNTIME:-}"
 IMAGE="${AIRPLAY_IMAGE:-airplay-presence:local}"
 CONTAINER_NAME="airplay-presence"
 BUILD_HASH_LABEL="org.airplay-presence.build-hash"
+LAYER_LABEL="org.airplay-presence.layer"
 
 FORCE_BUILD=0
 NO_BUILD=0
@@ -162,6 +163,34 @@ image_build_hash() {
         "$IMAGE" 2>/dev/null || true
 }
 
+# Every rebuild leaves the image it replaces behind, and with Podman the build
+# stages too (~800 MB each). Remove those, but not what the build just made or took
+# from the cache: that is what keeps the next one fast. $1 is the build's output,
+# where Podman names every layer it used. Images without our labels are never
+# touched, and without --force neither is one that a container still runs on; the
+# next build gets it.
+remove_old_builds() {
+    local used="" id label removed=0
+    if [[ $RUNTIME == *podman* ]]; then
+        used="$(sed -nE 's/^--> (Using cache )?([0-9a-f]{12})[0-9a-f]*$/\2/p' "$1")"
+        [[ -n $used ]] || return 0
+    fi
+    for label in "$BUILD_HASH_LABEL" "$LAYER_LABEL"; do
+        while IFS= read -r id; do
+            id="${id#sha256:}"
+            if [[ -z $id || $'\n'"$used"$'\n' == *$'\n'"${id:0:12}"$'\n'* ]]; then
+                continue
+            fi
+            if "$RUNTIME" rmi "$id" >/dev/null 2>&1; then
+                removed=$((removed + 1))
+            fi
+        done < <("$RUNTIME" images -q --no-trunc --filter dangling=true --filter "label=$label" 2>/dev/null)
+    done
+    if [[ $removed -gt 0 ]]; then
+        echo "removed $removed leftover image(s) of earlier builds"
+    fi
+}
+
 build_image() {
     ensure_submodule
     resolve_use_dns_sd
@@ -177,6 +206,13 @@ build_image() {
     if [[ $NO_CACHE -eq 1 ]]; then
         extra_args+=(--no-cache)
     fi
+    local build_help
+    build_help="$("$RUNTIME" build --help 2>/dev/null || true)"
+    if [[ $build_help == *--layer-label* ]]; then  # Podman 4.4+
+        extra_args+=(--layer-label "${LAYER_LABEL}=1")
+    fi
+    local build_log rc=0
+    build_log="$(mktemp)"
     echo "building $IMAGE with $RUNTIME (USE_DNS_SD=$USE_DNS_SD, INCLUDE_CLOUDFLARED=$INCLUDE_CLOUDFLARED) ..."
     "$RUNTIME" build \
         --build-arg "USE_DNS_SD=$USE_DNS_SD" \
@@ -184,7 +220,12 @@ build_image() {
         "${extra_args[@]}" \
         -t "$IMAGE" \
         -f Dockerfile \
-        .
+        . | tee "$build_log" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        remove_old_builds "$build_log"
+    fi
+    rm -f "$build_log"
+    return "$rc"
 }
 
 ensure_image() {
