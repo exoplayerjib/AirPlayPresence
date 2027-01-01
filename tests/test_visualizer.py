@@ -33,18 +33,57 @@ def test_smoother_fills_the_pane_at_any_volume(loudness):
 
 def test_smoother_rises_fast_falls_with_gravity_and_settles():
     smoother = SpectrumSmoother()
-    for _ in range(60):
-        top = smoother.step([1.0], FRAME)[0]
-    first = top - smoother.step([0.0], FRAME)[0]
-    second = top - first - smoother.step([0.0], FRAME)[0]
+    for _ in range(SPECTRUM_FPS * 2):
+        smoother.step([1.0], FRAME)
+    heights = []
+    for _ in range(3):  # a thirtieth of a second each; the first overcomes momentum
+        for _ in range(SPECTRUM_FPS // 30):
+            out = smoother.step([0.0], FRAME)
+        heights.append(out[0])
+    first, second = heights[0] - heights[1], heights[1] - heights[2]
     assert 0 < first < second  # accelerating, not snapping to zero
     for _ in range(SPECTRUM_FPS):
         smoother.step([0.0], FRAME)
     assert smoother.settled
     # and back up within a tenth of a second
-    for _ in range(3):
+    for _ in range(SPECTRUM_FPS // 10):
         out = smoother.step([1.0], FRAME)
     assert out[0] > 0.8
+
+
+def test_smoother_eases_into_a_jump_instead_of_jerking():
+    smoother = SpectrumSmoother()
+    for _ in range(SPECTRUM_FPS):
+        smoother.step([1.0, 0.0], FRAME)
+    heights = [0.0]
+    for _ in range(SPECTRUM_FPS // 5):
+        heights.append(smoother.step([1.0, 1.0], FRAME)[1])
+    moves = [b - a for a, b in zip(heights, heights[1:])]
+    fastest = moves.index(max(moves))
+    assert fastest > 0
+    assert moves[: fastest + 1] == sorted(moves[: fastest + 1])
+    assert moves[fastest:] == sorted(moves[fastest:], reverse=True)
+    assert max(moves) < 0.15
+
+
+def test_repaints_keep_up_with_the_animation():
+    from textual.screen import UPDATE_PERIOD
+
+    assert UPDATE_PERIOD <= FRAME
+
+
+@pytest.mark.parametrize("height", [1, 2, 9])
+def test_bars_are_drawn_in_eighths_of_a_row(height, monkeypatch):
+    view = SpectrumView(None)
+    monkeypatch.setattr(view, "refresh", lambda *_args, **_kwargs: view)
+    levels = [0.0, 0.3, 0.5, 1.0]
+    view._paint(levels, 7, height)  # four bars, one cell each, one cell apart
+    assert len(view._rows) == height and all(len(row) == 7 for row in view._rows)
+    for index, level in enumerate(levels):
+        column = [row[index * 2] for row in view._rows]
+        drawn = sum(" ▁▂▃▄▅▆▇█".index(cell) for cell in column)
+        assert drawn == max(1, round(level * height * 8))  # never below the baseline
+        assert column == sorted(column, key=" ▁▂▃▄▅▆▇█".index, reverse=True)
 
 
 def test_smoother_ignores_silence_and_follows_a_resize():

@@ -42,13 +42,14 @@ class SpectrumSmoother:
     * auto sensitivity: backs off quickly when bars would clip, creeps back up
       while there is headroom, so quiet and loud tracks both fill the pane;
     * gravity: a bar rises at once but falls with constant acceleration;
-    * easing: a short low-pass that hides the frame-to-frame FFT flutter.
+    * easing: two short low-passes in a row, which hide the frame-to-frame FFT
+      flutter and let a bar speed up and slow down instead of jerking.
 
     All rates are per second, so the motion does not depend on the frame rate.
     """
 
     GRAVITY = 3.2
-    EASE = 0.035
+    EASE = 0.025  # seconds, each of the two stages
     BACKOFF = 1.6
     RECOVER = 0.10
     # the first notes after silence should find their level within a few frames
@@ -59,6 +60,7 @@ class SpectrumSmoother:
         self._warming = True
         self._peak: list[float] = []
         self._fall: list[float] = []
+        self._mid: list[float] = []
         self._out: list[float] = []
 
     @property
@@ -69,12 +71,14 @@ class SpectrumSmoother:
         self._out = [0.0] * len(self._out)
         self._peak = list(self._out)
         self._fall = list(self._out)
+        self._mid = list(self._out)
 
     def step(self, raw: Sequence[float], dt: float) -> list[float]:
         count = len(raw)
         if count != len(self._out):  # first frame, or the terminal was resized
             self._peak = [0.0] * count
             self._fall = [0.0] * count
+            self._mid = [0.0] * count
             self._out = [0.0] * count
         dt = min(max(dt, 0.0), 0.25)
         loudest = max(raw, default=0.0)
@@ -97,7 +101,8 @@ class SpectrumSmoother:
                 self._peak[index] = falling = target
                 fall = 0.0
             self._fall[index] = fall
-            self._out[index] += (falling - self._out[index]) * ease
+            self._mid[index] += (falling - self._mid[index]) * ease
+            self._out[index] += (self._mid[index] - self._out[index]) * ease
         return self._out
 
 
@@ -198,14 +203,15 @@ class SpectrumView(Widget):
         bars, bar, gap = bar_geometry(width)
         margin = " " * ((width - (bars * (bar + gap) - gap)) // 2)
         spacer = " " * gap
-        eighths = [round(value * height * 8) for value in heights]
+        top = height * 8
+        eighths = [max(1, min(top, round(value * top))) for value in heights]
+        # glyphs[top + n] is a cell whose bar reaches n eighths above its floor:
+        # a lookup, because this runs for every cell of every frame
+        glyphs = [BLOCKS[0] * bar] * top + [block * bar for block in BLOCKS]
+        glyphs += [BLOCKS[-1] * bar] * (top - 8)
         rows = []
-        for row in range(height):  # bottom row first
-            floor = row * 8
-            cells = spacer.join(
-                BLOCKS[min(8, max(1 if row == 0 else 0, level - floor))] * bar
-                for level in eighths
-            )
+        for base in range(top, 0, -8):  # bottom row first
+            cells = spacer.join([glyphs[base + level] for level in eighths])
             rows.append((margin + cells).ljust(width))
         if len(rows) != len(self._rows):
             self._rows = rows

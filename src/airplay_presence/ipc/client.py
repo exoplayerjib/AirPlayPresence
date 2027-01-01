@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..constants import SPECTRUM_FPS
+from ..constants import SPECTRUM_FEED_FPS
 from ..ui.ringlog import LogLine
 from .protocol import (
     DEFAULT_CONTROL_SOCKET,
@@ -478,12 +478,13 @@ class _RemoteSpectrum:
         self._client.close()
 
     def _run(self) -> None:
+        due = 0.0
         while True:
             self._wanted.wait()
             if self._closed:
                 return
-            started = time.monotonic()
-            if started - self._asked_at > self.IDLE_AFTER:
+            now = time.monotonic()
+            if now - self._asked_at > self.IDLE_AFTER:
                 self._levels = None
                 self._wanted.clear()
                 continue
@@ -496,7 +497,10 @@ class _RemoteSpectrum:
                 self._closed = True
                 return
             self._levels = (levels[0], levels[1]) if levels else None
-            time.sleep(max(0.0, 1.0 / SPECTRUM_FPS - (time.monotonic() - started)))
+            # a fixed schedule: sleeping "the rest of the frame" drifts by every
+            # late wake-up; after a stall it starts over instead of catching up
+            due = max(due + 1.0 / SPECTRUM_FEED_FPS, time.monotonic())
+            time.sleep(max(0.0, due - time.monotonic()))
 
 
 class RemoteUiSession:
